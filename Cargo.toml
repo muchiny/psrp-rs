@@ -54,21 +54,18 @@ quick-xml = "0.42"
 uuid = { version = "1", features = ["v4"] }
 indexmap = { version = "2" }
 async-trait = "0.1"
-# Held at 0.9, and `rand` at 0.8 with it (rsa 0.9 takes `rand_core` 0.6
-# generators). `rsa` 0.10.0 fixes RUSTSEC-2023-0071, but `russh` 0.65.1
-# requires `rsa = "=0.10.0-rc.18"` and Cargo keeps a single 0.10.x, so
-# `rsa = "0.10"` fails to resolve under `ssh`. Details in `deny.toml`.
-rsa = { version = "0.9", default-features = false }
+# `rsa` 0.10.0 fixes RUSTSEC-2023-0071 (Marvin attack); `pkcs1v15` is opt-in
+# in 0.10 and required by MS-PSRP 2.2.2.4 for session-key wrapping.
+# `rand` 0.10 matches `rsa` 0.10 (`rand_core` 0.10), `winrm-rs` 3.0 and `russh`.
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
 aes = "0.9"
-rand = "0.8"
+rand = "0.10"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 serde = { version = "1", features = ["derive"], optional = true }
 # `ring` instead of the default `aws-lc-rs`: keeps `aws-lc-sys` out of the tree.
-# 0.65 for the client-side fixes against a hostile server: unbounded
-# EXT_INFO (GHSA-4p9f-7p9m-5vfg), a zero max packet size stalling the
-# channel (GHSA-fw5c-8223-6h42), nested host certificates exhausting the
-# stack (GHSA-3hm4-p7h4-rvwp).
-russh = { version = "0.65.0", default-features = false, features = ["ring", "rsa", "flate2"], optional = true }
+# 0.65.4 brings the client-side fixes against a hostile server (GHSA-4p9f-7p9m-5vfg,
+# GHSA-fw5c-8223-6h42, GHSA-3hm4-p7h4-rvwp) and moves `russh` to stable `rsa` 0.10.
+russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa", "flate2"], optional = true }
 hmac = { version = "0.13", optional = true }
 # HMAC-SHA1 for hashed `known_hosts` entries. Aliased because `sha1` was a
 # direct dependency on the 0.10 line until `rsa`'s `sha1` feature went away

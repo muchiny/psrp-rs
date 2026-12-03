@@ -31,7 +31,7 @@ jobs:
       - run: cargo test --locked ${{ matrix.features }}
 
   coverage:
-    name: coverage (seuil 92 % lignes)
+    name: coverage (92 % default / 85 % all-features)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,10 +45,9 @@ jobs:
           tool: cargo-llvm-cov
       # Mesuré le 2026-10-19 : 94,07 % (--lib). Seuil à 92 pour garder 2 points de marge.
       - run: cargo llvm-cov --locked --lib --summary-only --fail-under-lines 92
-      # Report for SonarQube Cloud: --all-features so that src/out_of_proc/
-      # (feature `ssh`) is measured. The gate above stays on the default
-      # features, where the 92 % was calibrated.
-      - run: cargo llvm-cov --locked --lib --all-features --cobertura --output-path cobertura.xml
+      # Blocking gate + report for SonarQube Cloud over `--all-features` so that
+      # `ssh` (`src/ssh.rs`, `src/out_of_proc/`) and `serde` are gated in CI too.
+      - run: cargo llvm-cov --locked --lib --all-features --fail-under-lines 85 --cobertura --output-path cobertura.xml
       - name: Keep cobertura.xml for the sonar job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -115,12 +114,11 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   vet:
-    # Informatif : vérifie la baseline cargo-vet (supply-chain/). Ne bloque
-    # jamais. Les lints durcis ne sont plus comptés ici : Cargo.toml les met à
-    # `warn`, donc les jobs `lint` et `sonar` les portent.
-    name: cargo vet (informatif)
+    # Vérifie les dépendances contre les audits publics importés et la
+    # baseline d'exemptions (supply-chain/imports.lock, hors réseau pour les
+    # audits grâce à --locked).
+    name: cargo vet
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,7 +126,7 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-vet@0.10.3
-      - name: cargo vet (baseline d'exemptions)
+      - name: cargo vet --locked
         run: cargo vet --locked
 
   msrv:

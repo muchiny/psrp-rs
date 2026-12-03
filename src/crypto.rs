@@ -38,9 +38,9 @@
 use aes::Aes256;
 use aes::cipher::Array;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
-use rand::RngCore;
+use rand::Rng as _;
 use rsa::traits::PublicKeyParts;
-use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Encrypt, PrivateKey, PublicKey};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{PsrpError, Result};
@@ -68,7 +68,7 @@ const SECURE_STRING_IV: [u8; 16] = [0; 16];
 
 /// Client-side RSA key used for PSRP session-key negotiation.
 pub struct ClientSessionKey {
-    private: RsaPrivateKey,
+    private: PrivateKey,
 }
 
 impl std::fmt::Debug for ClientSessionKey {
@@ -82,8 +82,8 @@ impl std::fmt::Debug for ClientSessionKey {
 impl ClientSessionKey {
     /// Generate a fresh 2048-bit RSA keypair.
     pub fn generate() -> Result<Self> {
-        let mut rng = rand::thread_rng();
-        let private = RsaPrivateKey::new(&mut rng, 2048)
+        let mut rng = rand::rng();
+        let private = PrivateKey::new(&mut rng, 2048)
             .map_err(|e| PsrpError::protocol(format!("RSA keygen: {e}")))?;
         Ok(Self { private })
     }
@@ -110,7 +110,7 @@ impl ClientSessionKey {
     /// ```
     #[must_use]
     pub fn public_blob(&self) -> Vec<u8> {
-        let public = RsaPublicKey::from(&self.private);
+        let public = PublicKey::from(&self.private);
         let mut blob = Vec::with_capacity(8 + 12 + 256);
         // BLOBHEADER
         blob.push(0x06);
@@ -121,15 +121,15 @@ impl ClientSessionKey {
         // RSAPUBKEY
         blob.extend_from_slice(b"RSA1");
         blob.extend_from_slice(&2048u32.to_le_bytes());
-        let e_bytes = public.e().to_bytes_le();
+        let e_bytes = public.e().to_le_bytes();
         let mut exp = [0u8; 4];
         // Little-endian, truncated to 4 bytes (the zip stops at the shorter).
-        for (dst, src) in exp.iter_mut().zip(&e_bytes) {
+        for (dst, src) in exp.iter_mut().zip(e_bytes.as_ref()) {
             *dst = *src;
         }
         blob.extend_from_slice(&exp);
         // Force modulus to exactly 256 bytes (little-endian).
-        let mut modulus = public.n().to_bytes_le();
+        let mut modulus = public.n().to_le_bytes().into_vec();
         if modulus.len() > 256 {
             modulus.truncate(256);
         } else {
@@ -189,7 +189,7 @@ impl ClientSessionKey {
         big_endian.reverse();
         let mut decrypted = self
             .private
-            .decrypt_blinded(&mut rand::thread_rng(), Pkcs1v15Encrypt, &big_endian)
+            .decrypt_blinded(&mut rand::rng(), Pkcs1v15Encrypt, &big_endian)
             // One fixed message for every post-RSA failure: a bad padding
             // and a wrong plaintext length must not be told apart (the
             // Bleichenbacher oracle), so neither the cause nor the length
@@ -234,7 +234,7 @@ impl SessionKey {
     #[must_use]
     pub fn random() -> Self {
         let mut key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut key);
+        rand::rng().fill_bytes(&mut key);
         Self { key }
     }
 
@@ -361,7 +361,7 @@ impl SessionKey {
 /// What a PSRP server does with a `PUBLIC_KEY` message, for the tests.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use rsa::{BigUint, Pkcs1v15Encrypt, RsaPublicKey};
+    use rsa::{BoxedUint, Pkcs1v15Encrypt, PublicKey};
 
     use super::SESSION_KEY_BLOB_HEADER;
 
@@ -372,10 +372,10 @@ pub(crate) mod test_support {
     pub(crate) fn server_wrap_raw(public_blob: &[u8], key: &[u8]) -> Vec<u8> {
         assert_eq!(public_blob.len(), 8 + 12 + 256, "not a PUBLICKEYBLOB");
         let e = u32::from_le_bytes(public_blob[16..20].try_into().unwrap());
-        let n = BigUint::from_bytes_le(&public_blob[20..]);
-        let public = RsaPublicKey::new(n, BigUint::from(e)).unwrap();
+        let n = BoxedUint::from_le_slice(&public_blob[20..], 2048).unwrap();
+        let public = PublicKey::new(n, BoxedUint::from(e)).unwrap();
         let mut ct = public
-            .encrypt(&mut rand::thread_rng(), Pkcs1v15Encrypt, key)
+            .encrypt(&mut rand::rng(), Pkcs1v15Encrypt, key)
             .unwrap();
         ct.reverse();
         let mut out = SESSION_KEY_BLOB_HEADER.to_vec();
@@ -632,8 +632,8 @@ mod tests {
         );
         assert!(b64.starts_with("BgIAAACkAABSU0ExAAgAAAEAAQ"), "{b64}");
         // The modulus is the key's own, little-endian.
-        let public = RsaPublicKey::from(&k.private);
-        let mut n = public.n().to_bytes_le();
+        let public = PublicKey::from(&k.private);
+        let mut n = public.n().to_le_bytes().into_vec();
         n.resize(256, 0);
         assert_eq!(&blob[20..], n.as_slice());
     }
@@ -674,7 +674,7 @@ mod tests {
         let client = ClientSessionKey::generate().unwrap();
         let aes = {
             let mut k = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut k);
+            rand::rng().fill_bytes(&mut k);
             k
         };
         let blob = test_support::server_wrap_session_key(&client.public_blob(), &aes);
