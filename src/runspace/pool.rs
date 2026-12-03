@@ -1,6 +1,7 @@
 //! Async driver that owns the transport and executes the state machine's
 //! actions.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use uuid::Uuid;
@@ -271,10 +272,17 @@ impl RunspacePoolBuilder {
     /// `SshPsrpTransport` or a mock transport), sending `SessionCapability`
     /// and `InitRunspacePool` and draining until `Opened` with the configured
     /// [`ReceiveLimits`] active from the first byte read.
-    pub async fn open<T: PsrpTransport>(self, transport: T) -> Result<RunspacePool<T>> {
+    pub async fn open<T: PsrpTransport>(self, mut transport: T) -> Result<RunspacePool<T>> {
         let (min, max, host, host_info, limits) = self.resolve();
-        let machine = RunspacePoolStateMachine::new(Uuid::new_v4(), min, max)?
-            .with_host_info(host_info.clone());
+        let machine = match RunspacePoolStateMachine::new(Uuid::new_v4(), min, max) {
+            Ok(m) => m.with_host_info(host_info.clone()),
+            Err(e) => {
+                if let Err(close_err) = transport.close_shell().await {
+                    tracing::debug!("shell close after invalid pool bounds: {close_err}");
+                }
+                return Err(e);
+            }
+        };
         let mut pool = RunspacePool {
             transport,
             reassembler: Reassembler::with_max_message_size(limits.max_message_size()),
@@ -286,6 +294,7 @@ impl RunspacePoolBuilder {
             session_key: None,
             pending_client_key: None,
             deferred_host_responses: Vec::new(),
+            deferred_encrypted_responses: VecDeque::new(),
             pending_messages: Vec::new(),
             limits,
             pool_key_exchanges: 0,
@@ -300,12 +309,19 @@ impl RunspacePoolBuilder {
     /// [`ReceiveLimits`] active from the first byte read.
     pub async fn open_from_transport<T: PsrpTransport>(
         self,
-        transport: T,
+        mut transport: T,
         rpid: Uuid,
     ) -> Result<RunspacePool<T>> {
         let (min, max, host, host_info, limits) = self.resolve();
-        let mut machine =
-            RunspacePoolStateMachine::new(rpid, min, max)?.with_host_info(host_info.clone());
+        let mut machine = match RunspacePoolStateMachine::new(rpid, min, max) {
+            Ok(m) => m.with_host_info(host_info.clone()),
+            Err(e) => {
+                if let Err(close_err) = transport.close_shell().await {
+                    tracing::debug!("shell close after invalid pool bounds: {close_err}");
+                }
+                return Err(e);
+            }
+        };
         let _ = machine.open(); // actions already sent in creationXml
         let pool = RunspacePool {
             transport,
@@ -318,6 +334,7 @@ impl RunspacePoolBuilder {
             session_key: None,
             pending_client_key: None,
             deferred_host_responses: Vec::new(),
+            deferred_encrypted_responses: VecDeque::new(),
             pending_messages: Vec::new(),
             limits,
             pool_key_exchanges: 0,
@@ -347,6 +364,9 @@ pub struct RunspacePool<T: PsrpTransport> {
     /// Host-call answers holding a `SecureString`, parked until the session
     /// key arrives (sent encrypted then, never in clear).
     deferred_host_responses: Vec<DeferredHostResponse>,
+    /// Pre-encrypted host-call response bodies queued for sending after the
+    /// session key arrived, so `SessionKey` is never cloned across `.await`.
+    deferred_encrypted_responses: VecDeque<(MessageType, Uuid, String)>,
     /// Messages decoded from a single recv_chunk that contained multiple
     /// PSRP messages. Drained before the next transport read.
     pending_messages: Vec<PsrpMessage>,
@@ -521,6 +541,13 @@ impl<T: PsrpTransport> RunspacePool<T> {
 
     /// Like [`open_from_transport`](Self::open_from_transport) but with
     /// a custom host.
+    ///
+    /// Over WinRM, pair this with
+    /// [`build_creation_fragments_with_host_info`](Self::build_creation_fragments_with_host_info)
+    /// (passing `host.host_info()`) so the server's `InitRunspacePool` matches
+    /// the host advertised on subsequent pipelines — or use
+    /// [`RunspacePoolBuilder::open_winrm`], which builds the matching creation
+    /// fragments automatically.
     pub async fn open_from_transport_with_host(
         transport: T,
         rpid: Uuid,
@@ -610,10 +637,14 @@ impl<T: PsrpTransport> RunspacePool<T> {
             return Err(PsrpError::protocol("pool already closed"));
         }
         self.closed = true;
-        if !self.deferred_host_responses.is_empty() {
+        let parked_count = self
+            .deferred_host_responses
+            .len()
+            .saturating_add(self.deferred_encrypted_responses.len());
+        if parked_count > 0 {
             tracing::warn!(
-                parked = self.deferred_host_responses.len(),
-                "disconnecting with host calls still waiting for a session key: they will not be answered"
+                parked = parked_count,
+                "disconnecting with host calls still waiting to be answered: they will not be sent"
             );
         }
         let shell_id = match self.transport.disconnect_shell().await {
@@ -891,19 +922,29 @@ impl<T: PsrpTransport> RunspacePool<T> {
         Ok(())
     }
 
-    /// Send the parked host answers, encrypted. One at a time, and removed
-    /// once sent: a read dropped in the middle (a cancelled pipeline) leaves
-    /// the rest for the next one.
+    /// Encrypt and send the parked host answers, one at a time.
+    ///
+    /// Every parked plaintext `DeferredHostResponse` is encrypted synchronously
+    /// while borrowing `&self.session_key` (never cloning the key across an
+    /// `.await`) and immediately dropped (wiping its `SecureString`s) before
+    /// any network send. Each pre-encrypted body is popped only once sent, so
+    /// a read dropped in the middle leaves the rest for the next one.
     async fn flush_deferred_host_responses(&mut self) -> Result<()> {
-        let Some(key) = self.session_key.clone() else {
-            return Ok(());
-        };
-        while let Some(parked) = self.deferred_host_responses.first() {
-            let value = encrypt_secure_strings(&parked.value, &key);
-            let body = build_host_response_body(parked.ci, parked.mi, &value);
-            let (response_type, pid) = (parked.response_type, parked.pid);
+        if let Some(key) = self.session_key.as_ref() {
+            for parked in self.deferred_host_responses.drain(..) {
+                let value = encrypt_secure_strings(&parked.value, key);
+                let body = build_host_response_body(parked.ci, parked.mi, &value);
+                self.deferred_encrypted_responses.push_back((
+                    parked.response_type,
+                    parked.pid,
+                    body,
+                ));
+            }
+        }
+        while let Some((response_type, pid, body)) = self.deferred_encrypted_responses.front() {
+            let (response_type, pid, body) = (*response_type, *pid, body.clone());
             self.send_pipeline_message(response_type, pid, body).await?;
-            self.deferred_host_responses.remove(0);
+            self.deferred_encrypted_responses.pop_front();
         }
         Ok(())
     }
@@ -965,8 +1006,11 @@ impl<T: PsrpTransport> RunspacePool<T> {
 
     pub(crate) async fn next_message(&mut self) -> Result<PsrpMessage> {
         loop {
-            // Answers parked for a key that `set_session_key` has since given.
-            if !self.deferred_host_responses.is_empty() && self.session_key.is_some() {
+            // Answers parked for a key that `set_session_key` has since given,
+            // or pre-encrypted responses remaining after a previously dropped send.
+            if (!self.deferred_host_responses.is_empty() && self.session_key.is_some())
+                || !self.deferred_encrypted_responses.is_empty()
+            {
                 self.flush_deferred_host_responses().await?;
             }
             // Drain any buffered messages from a previous recv_chunk that
@@ -1086,41 +1130,42 @@ impl<T: PsrpTransport> RunspacePool<T> {
         // the key arrives.
         let mut value = response_value;
         if contains_secure_string(&value) {
-            match self.session_key.clone() {
-                Some(key) => {
-                    let encrypted = encrypt_secure_strings(&value, &key);
-                    // The plaintext the host returned is not needed any more.
+            if let Some(key) = self.session_key.as_ref() {
+                let encrypted = encrypt_secure_strings(&value, key);
+                // The plaintext the host returned is not needed any more.
+                wipe_secure_strings(&mut value);
+                value = encrypted;
+            } else {
+                let total_parked = self
+                    .deferred_host_responses
+                    .len()
+                    .saturating_add(self.deferred_encrypted_responses.len());
+                if total_parked >= MAX_DEFERRED_HOST_RESPONSES {
+                    // The server keeps asking and gives no key: this
+                    // answer is refused, not parked with the others.
                     wipe_secure_strings(&mut value);
-                    value = encrypted;
-                }
-                None => {
-                    if self.deferred_host_responses.len() >= MAX_DEFERRED_HOST_RESPONSES {
-                        // The server keeps asking and gives no key: this
-                        // answer is refused, not parked with the others.
-                        wipe_secure_strings(&mut value);
-                        let body = build_host_response_error_body(
-                            ci,
-                            mi_raw,
-                            "too many answers are waiting for the session key",
-                        );
-                        return self
-                            .send_pipeline_message(response_type, msg.pid, body)
-                            .await;
-                    }
-                    // Parked before the exchange is started: if that fails,
-                    // or this call is dropped while it waits, the answer is
-                    // dropped with it and `Drop` wipes its plaintext.
-                    let waiting = DeferredHostResponse {
-                        response_type,
-                        pid: msg.pid,
+                    let body = build_host_response_error_body(
                         ci,
-                        mi: mi_raw,
-                        value,
-                    };
-                    self.ensure_key_exchange_started().await?;
-                    self.deferred_host_responses.push(waiting);
-                    return Ok(());
+                        mi_raw,
+                        "too many answers are waiting for the session key",
+                    );
+                    return self
+                        .send_pipeline_message(response_type, msg.pid, body)
+                        .await;
                 }
+                // Parked before the exchange is started: if that fails,
+                // or this call is dropped while it waits, the answer is
+                // dropped with it and `Drop` wipes its plaintext.
+                let waiting = DeferredHostResponse {
+                    response_type,
+                    pid: msg.pid,
+                    ci,
+                    mi: mi_raw,
+                    value,
+                };
+                self.ensure_key_exchange_started().await?;
+                self.deferred_host_responses.push(waiting);
+                return Ok(());
             }
         }
         let body = build_host_response_body(ci, mi_raw, &value);
@@ -1133,7 +1178,8 @@ impl<T: PsrpTransport> RunspacePool<T> {
     }
 
     pub(crate) async fn signal_transport_stop(&mut self) -> Result<()> {
-        self.transport.signal_stop().await
+        let stopped = self.transport.signal_stop().await;
+        self.observe(stopped)
     }
 
     /// The reader of the pipeline gives up before its end (see
@@ -1297,6 +1343,7 @@ impl DisconnectedPool {
             session_key: self.session_key,
             pending_client_key: None,
             deferred_host_responses: Vec::new(),
+            deferred_encrypted_responses: VecDeque::new(),
             pending_messages: Vec::new(),
             limits: self.limits,
             pool_key_exchanges: 0,
@@ -1401,14 +1448,40 @@ pub(crate) fn build_host_response_body(ci: i64, mi: i64, value: &PsValue) -> Str
     to_clixml(&PsValue::Object(obj))
 }
 
+/// Build a `*HostResponse` error body matching PowerShell's
+/// `RemoteHostEncoder.EncodeException` / `ErrorRecord.FromPSObjectForRemoting`
+/// wire contract.
 pub(crate) fn build_host_response_error_body(ci: i64, mi: i64, message: &str) -> String {
-    let exception = PsObject::new()
+    let mut exception = PsObject::new()
         .with("Message", PsValue::String(message.to_string()))
-        .with_type_names(["System.Exception"]);
+        .with_type_names(["System.Exception", "System.Object"]);
+    exception.to_string = Some(message.to_string());
+
+    let mut error_record = PsObject::new()
+        .with("Exception", PsValue::Object(exception))
+        .with("TargetObject", PsValue::Null)
+        .with(
+            "FullyQualifiedErrorId",
+            PsValue::String("RemoteHostExecutionException".into()),
+        )
+        .with("InvocationInfo", PsValue::Null)
+        .with("ErrorCategory_Category", PsValue::I32(0))
+        .with("ErrorCategory_Activity", PsValue::String(String::new()))
+        .with("ErrorCategory_Reason", PsValue::String("Exception".into()))
+        .with("ErrorCategory_TargetName", PsValue::String(String::new()))
+        .with("ErrorCategory_TargetType", PsValue::String(String::new()))
+        .with(
+            "ErrorCategory_Message",
+            PsValue::String(message.to_string()),
+        )
+        .with("SerializeExtendedInfo", PsValue::Bool(false))
+        .with_type_names(["System.Management.Automation.ErrorRecord", "System.Object"]);
+    error_record.to_string = Some(message.to_string());
+
     let obj = PsObject::new()
         .with("ci", PsValue::I64(ci))
         .with("mi", PsValue::I64(mi))
-        .with("me", PsValue::Object(exception));
+        .with("me", PsValue::Object(error_record));
     to_clixml(&PsValue::Object(obj))
 }
 
@@ -2545,6 +2618,44 @@ mod tests {
         assert!(err.contains("<I64 N=\"ci\">3</I64>"));
         assert!(err.contains("<I64 N=\"mi\">51</I64>"));
         assert!(err.contains("boom"));
+        // Verify full PowerShell ErrorRecord.FromPSObjectForRemoting wire shape.
+        let parsed = parse_clixml(&err).unwrap();
+        let root = parsed[0].as_object().unwrap();
+        let me = root.get("me").unwrap().as_object().unwrap();
+        assert_eq!(
+            me.type_names,
+            vec!["System.Management.Automation.ErrorRecord", "System.Object"]
+        );
+        let exc = me.get("Exception").unwrap().as_object().unwrap();
+        assert_eq!(exc.get("Message"), Some(&PsValue::String("boom".into())));
+        assert_eq!(me.get("TargetObject"), Some(&PsValue::Null));
+        assert_eq!(
+            me.get("FullyQualifiedErrorId"),
+            Some(&PsValue::String("RemoteHostExecutionException".into()))
+        );
+        assert_eq!(me.get("InvocationInfo"), Some(&PsValue::Null));
+        assert_eq!(me.get("ErrorCategory_Category"), Some(&PsValue::I32(0)));
+        assert_eq!(
+            me.get("ErrorCategory_Activity"),
+            Some(&PsValue::String(String::new()))
+        );
+        assert_eq!(
+            me.get("ErrorCategory_Reason"),
+            Some(&PsValue::String("Exception".into()))
+        );
+        assert_eq!(
+            me.get("ErrorCategory_TargetName"),
+            Some(&PsValue::String(String::new()))
+        );
+        assert_eq!(
+            me.get("ErrorCategory_TargetType"),
+            Some(&PsValue::String(String::new()))
+        );
+        assert_eq!(
+            me.get("ErrorCategory_Message"),
+            Some(&PsValue::String("boom".into()))
+        );
+        assert_eq!(me.get("SerializeExtendedInfo"), Some(&PsValue::Bool(false)));
     }
 
     #[tokio::test]
@@ -3311,5 +3422,34 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, PsrpError::Fragment(_)), "{err:?}");
         assert!(*t.closed.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn builder_closes_transport_shell_on_invalid_bounds() {
+        let t1 = MockTransport::new();
+        let err = RunspacePoolBuilder::new()
+            .min_runspaces(4)
+            .max_runspaces(1)
+            .open(t1.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PsrpError::Protocol(_)), "{err:?}");
+        assert!(
+            *t1.closed.lock().unwrap(),
+            "open must close shell on invalid bounds"
+        );
+
+        let t2 = MockTransport::new();
+        let err = RunspacePoolBuilder::new()
+            .min_runspaces(0)
+            .max_runspaces(1)
+            .open_from_transport(t2.clone(), Uuid::new_v4())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PsrpError::Protocol(_)), "{err:?}");
+        assert!(
+            *t2.closed.lock().unwrap(),
+            "open_from_transport must close shell on invalid bounds"
+        );
     }
 }

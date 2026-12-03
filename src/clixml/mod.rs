@@ -501,9 +501,21 @@ impl From<f64> for PsValue {
     }
 }
 
+impl From<char> for PsValue {
+    fn from(v: char) -> Self {
+        Self::Char(v)
+    }
+}
+
 impl From<Vec<u8>> for PsValue {
     fn from(v: Vec<u8>) -> Self {
         Self::Bytes(v)
+    }
+}
+
+impl From<&[u8]> for PsValue {
+    fn from(v: &[u8]) -> Self {
+        Self::Bytes(v.to_vec())
     }
 }
 
@@ -780,7 +792,9 @@ mod tests {
         assert_eq!(PsValue::from(4u64), PsValue::U64(4));
         assert_eq!(PsValue::from(1.5f32), PsValue::F32(1.5));
         assert_eq!(PsValue::from(2.5f64), PsValue::Double(2.5));
+        assert_eq!(PsValue::from('x'), PsValue::Char('x'));
         assert_eq!(PsValue::from(vec![1u8, 2]), PsValue::Bytes(vec![1, 2]));
+        assert_eq!(PsValue::from(&[3u8, 4][..]), PsValue::Bytes(vec![3, 4]));
         assert_eq!(PsValue::from(id), PsValue::Guid(id));
         assert_eq!(PsValue::from(obj.clone()), PsValue::Object(obj));
         assert_eq!(

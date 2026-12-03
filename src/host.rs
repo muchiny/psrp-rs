@@ -160,6 +160,18 @@ impl Default for HostDefaultData {
 /// When `false` ([`HostInfo::interactive`]), PowerShell constructs a
 /// `ServerRemoteHost` and forwards `Write-Host`, `Read-Host`, prompts, and
 /// credential requests to the pool's [`PsHost`].
+///
+/// # Field invariants
+///
+/// Prefer the constructors [`HostInfo::null`], [`HostInfo::interactive`], and
+/// [`HostInfo::with_default_data`]. When constructing a value manually:
+///
+/// * If `is_host_ui_null` is `false`, `is_host_null` must also be `false`.
+/// * If `is_host_raw_ui_null` is `false`, both `is_host_null` and
+///   `is_host_ui_null` must be `false`, and `host_default_data` should be
+///   `Some(_)` (PowerShell's `ServerRemoteHostRawUserInterface` expects cached
+///   raw-UI values when RawUI is advertised).
+/// * [`HostDefaultData::cursor_size`] should be in `1..=100`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -346,26 +358,76 @@ impl PsHost for NoInteractionHost {
 }
 
 /// A host that captures every write into shared buffers and rejects
-/// every interactive read. Useful in tests.
-#[derive(Debug, Clone, Default)]
+/// every interactive read. Useful in tests and non-interactive tools that want
+/// to capture `Write-Host` output.
+///
+/// Total buffered text across all streams is capped (default
+/// [`BufferedHost::DEFAULT_MAX_BYTES`], 16 MiB) so a chatty or hostile remote
+/// server cannot exhaust client memory via `Write-Host` callbacks; writes that
+/// would exceed the cap are silently dropped.
+#[derive(Debug, Clone)]
 pub struct BufferedHost {
     inner: std::sync::Arc<std::sync::Mutex<BufferedHostInner>>,
 }
 
-#[derive(Debug, Default)]
+impl Default for BufferedHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug)]
 struct BufferedHostInner {
     pub lines: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub verbose: Vec<String>,
     pub debug: Vec<String>,
+    buffered_bytes: usize,
+    max_bytes: usize,
+}
+
+impl BufferedHostInner {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            warnings: Vec::new(),
+            errors: Vec::new(),
+            verbose: Vec::new(),
+            debug: Vec::new(),
+            buffered_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn try_push(buf_bytes: &mut usize, max_bytes: usize, target: &mut Vec<String>, text: &str) {
+        let next = buf_bytes.saturating_add(text.len());
+        if next > max_bytes {
+            return;
+        }
+        *buf_bytes = next;
+        target.push(text.to_string());
+    }
 }
 
 impl BufferedHost {
-    /// Create an empty buffered host.
+    /// Default total byte cap across all captured streams (16 MiB).
+    pub const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    /// Create an empty buffered host with the default [`Self::DEFAULT_MAX_BYTES`]
+    /// memory cap.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_bytes(Self::DEFAULT_MAX_BYTES)
+    }
+
+    /// Create an empty buffered host capping total captured text across all
+    /// streams to `max_bytes`.
+    #[must_use]
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(BufferedHostInner::new(max_bytes))),
+        }
     }
 
     /// Snapshot of everything written to the "write line" stream.
@@ -402,46 +464,82 @@ impl BufferedHost {
 #[async_trait]
 impl PsHost for BufferedHost {
     async fn write_line(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lines
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.lines,
+            text,
+        );
     }
     async fn write(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lines
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.lines,
+            text,
+        );
     }
     async fn write_error_line(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .errors
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.errors,
+            text,
+        );
     }
     async fn write_warning_line(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .warnings
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.warnings,
+            text,
+        );
     }
     async fn write_verbose_line(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .verbose
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.verbose,
+            text,
+        );
     }
     async fn write_debug_line(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .debug
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.debug,
+            text,
+        );
     }
 }
 
@@ -1475,5 +1573,17 @@ mod tests {
         for (color, expected) in colors {
             assert_eq!(color.to_i32(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn buffered_host_respects_max_bytes_cap() {
+        let h = BufferedHost::with_max_bytes(10);
+        h.write_line("12345").await; // 5 bytes
+        h.write_warning_line("67890").await; // 10 bytes total — accepted
+        h.write_line("overflow").await; // 18 > 10 — dropped
+        h.write_error_line("x").await; // 11 > 10 — dropped
+        assert_eq!(h.lines(), vec!["12345".to_string()]);
+        assert_eq!(h.warnings(), vec!["67890".to_string()]);
+        assert_eq!(h.errors(), Vec::<String>::new());
     }
 }

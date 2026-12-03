@@ -581,13 +581,25 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
     /// subsequent call returns `Ok(None)`.
     ///
     /// Host callbacks (`PsHost`) arriving while reading are dispatched
-    /// transparently, and all decoded values are charged against the pool's
-    /// [`ReceiveLimits::max_pipeline_size`](crate::ReceiveLimits::max_pipeline_size).
+    /// transparently. Every decoded stream value is charged **cumulatively**
+    /// against the pool's
+    /// [`ReceiveLimits::max_pipeline_size`](crate::ReceiveLimits::max_pipeline_size)
+    /// for the lifetime of the pipeline (size `max_pipeline_size` accordingly
+    /// for long-running high-volume streams).
     ///
     /// If the pipeline was started with [`Pipeline::with_input`] (`true`), call
     /// [`end_input`](Self::end_input) once all input has been written (or
     /// interleave `write_input` and `next_event` if the remote command emits
     /// output per input object).
+    ///
+    /// # Cancel safety
+    ///
+    /// Prefer [`next_event_with_cancel`](Self::next_event_with_cancel) over
+    /// dropping this future inside `tokio::select!` or `tokio::time::timeout`.
+    /// Over WinRM, a dropped `Receive` is parked and resumed, but dropping
+    /// `next_event` while answering a host call or reading over SSH can leave
+    /// the pool desynchronized; close the pool instead of reusing it if this
+    /// future is dropped before completion.
     ///
     /// # Errors
     ///
@@ -599,12 +611,11 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
         self.next_event_inner(None).await
     }
 
-    /// Like [`next_event`](Self::next_event), with cancellation support.
+    /// Like [`next_event`](Self::next_event), with cooperative cancellation.
     ///
     /// If `cancel` fires (either before or during the read), sends a stop
-    /// signal once, drains until the server confirms `Stopped` (or the
-    /// transport reports the command gone), and returns
-    /// [`PsrpError::Cancelled`].
+    /// signal once, drains until the server confirms `Stopped` (or ends the
+    /// command), and returns [`PsrpError::Cancelled`].
     pub async fn next_event_with_cancel(
         &mut self,
         cancel: &tokio_util::sync::CancellationToken,
@@ -666,7 +677,10 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
             if !self.cancel_signalled
                 && cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
             {
-                self.pool.signal_transport_stop().await?;
+                if let Err(e) = self.pool.signal_transport_stop().await {
+                    self.finished = true;
+                    return Err(e);
+                }
                 self.cancel_signalled = true;
                 self.pending_events.clear();
             }
@@ -682,7 +696,10 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
                     tokio::select! {
                         biased;
                         () = token.cancelled() => {
-                            self.pool.signal_transport_stop().await?;
+                            if let Err(e) = self.pool.signal_transport_stop().await {
+                                self.finished = true;
+                                return Err(e);
+                            }
                             self.cancel_signalled = true;
                             self.pending_events.clear();
                             continue;
@@ -724,14 +741,15 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
                 continue;
             }
 
-            let decoded = match decode_pipeline_message(&msg, &mut self.budget) {
-                Ok(decoded) => decoded,
-                Err(e) => {
-                    stop_abandoned_pipeline(self.pool, self.cancel_signalled).await;
-                    self.finished = true;
-                    return Err(e);
-                }
-            };
+            let decoded =
+                match decode_pipeline_message(&msg, &mut self.budget, self.cancel_signalled) {
+                    Ok(decoded) => decoded,
+                    Err(e) => {
+                        stop_abandoned_pipeline(self.pool, self.cancel_signalled).await;
+                        self.finished = true;
+                        return Err(e);
+                    }
+                };
 
             match decoded {
                 DecodedMessage::State(state) => {
@@ -753,6 +771,9 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
                         }
                         state if state.is_terminal() => {
                             self.finished = true;
+                            if self.cancel_signalled {
+                                return Err(PsrpError::Cancelled);
+                            }
                             return Ok(Some(PipelineEvent::State(state)));
                         }
                         state => {
@@ -826,7 +847,16 @@ enum DecodedMessage {
 
 /// Decode one pipeline PSRP message against `budget` into stream events or a
 /// [`PipelineState`].
-fn decode_pipeline_message(msg: &PsrpMessage, budget: &mut DecodeBudget) -> Result<DecodedMessage> {
+///
+/// When `discard` is `true` (draining after caller cancellation), stream
+/// values are validated with [`parse_clixml_transient`] so malformed XML or an
+/// oversized individual message still aborts the drain, without charging the
+/// pipeline's cumulative budget (which may already be nearly full).
+fn decode_pipeline_message(
+    msg: &PsrpMessage,
+    budget: &mut DecodeBudget,
+    discard: bool,
+) -> Result<DecodedMessage> {
     let wrap: fn(PsValue) -> PipelineEvent = match msg.message_type {
         MessageType::PipelineOutput => PipelineEvent::Output,
         MessageType::ErrorRecord => PipelineEvent::Error,
@@ -843,7 +873,11 @@ fn decode_pipeline_message(msg: &PsrpMessage, budget: &mut DecodeBudget) -> Resu
         }
         _ => return Ok(DecodedMessage::Ignored),
     };
-    let values = parse_clixml_within(&msg.data, budget)?;
+    let values = if discard {
+        parse_clixml_transient(&msg.data, budget)?
+    } else {
+        parse_clixml_within(&msg.data, budget)?
+    };
     Ok(DecodedMessage::Events(
         values.into_iter().map(wrap).collect(),
     ))
@@ -872,7 +906,7 @@ fn file_message(
     result: &mut PipelineResult,
     budget: &mut DecodeBudget,
 ) -> Result<Option<PipelineState>> {
-    match decode_pipeline_message(msg, budget)? {
+    match decode_pipeline_message(msg, budget, false)? {
         DecodedMessage::State(state) => {
             result.state = state;
             Ok(Some(state))
@@ -2730,6 +2764,105 @@ mod tests {
         };
         assert!(msg.starts_with("fatal; e0; e1; "), "{msg}");
         assert!(msg.ends_with("e7; … and 4 more"), "{msg}");
+        drop(handle);
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_cancel_returns_cancelled_even_if_completed_arrives() {
+        // Server finishes naturally with Output + Completed while our stop
+        // signal is in flight: because post-cancel events were dropped, the
+        // caller must get Err(Cancelled), never Ok(Completed) with truncated output.
+        let t = MockTransport::new();
+        let mut pool = opened_pool_with(&t).await;
+        let rpid = pool.id();
+        let pid = Uuid::new_v4();
+
+        t.push_incoming(encode_message(
+            10,
+            &make_data_message(
+                MessageType::PipelineOutput,
+                "<I32>1</I32>".into(),
+                rpid,
+                pid,
+            ),
+        ));
+        t.push_incoming(encode_message(
+            11,
+            &make_data_message(
+                MessageType::PipelineOutput,
+                "<I32>2</I32>".into(),
+                rpid,
+                pid,
+            ),
+        ));
+        t.push_incoming(encode_message(
+            12,
+            &make_data_message(MessageType::PipelineState, COMPLETED.into(), rpid, pid),
+        ));
+
+        let mut handle = Pipeline::new("race")
+            .__with_forced_pid_for_test(pid)
+            .start(&mut pool)
+            .await
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert_eq!(
+            handle.next_event_with_cancel(&cancel).await.unwrap(),
+            Some(PipelineEvent::Output(PsValue::I32(1)))
+        );
+        cancel.cancel();
+        let err = handle.next_event_with_cancel(&cancel).await.unwrap_err();
+        assert!(matches!(err, PsrpError::Cancelled), "{err:?}");
+        assert_eq!(handle.next_event().await.unwrap(), None);
+        drop(handle);
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_cancel_drain_does_not_trip_budget_near_limit() {
+        let t = MockTransport::new();
+        let mut pool = opened_pool_with(&t).await;
+        pool.set_receive_limits(crate::ReceiveLimits::default().with_max_pipeline_size(1024));
+        let rpid = pool.id();
+        let pid = Uuid::new_v4();
+
+        // First message fills most of the 1024-byte pipeline budget.
+        let chunk = format!("<S>{}</S>", "a".repeat(600));
+        t.push_incoming(encode_message(
+            10,
+            &make_data_message(MessageType::PipelineOutput, chunk.clone(), rpid, pid),
+        ));
+        // Second message arrives after cancel; together they would exceed 1024,
+        // but draining after cancel must not charge the cumulative budget.
+        t.push_incoming(encode_message(
+            11,
+            &make_data_message(MessageType::PipelineOutput, chunk, rpid, pid),
+        ));
+        t.push_incoming(encode_message(
+            12,
+            &make_state_message(
+                MessageType::PipelineState,
+                "PipelineState",
+                PipelineState::Stopped as i32,
+                rpid,
+                pid,
+            ),
+        ));
+
+        let mut handle = Pipeline::new("near-limit")
+            .__with_forced_pid_for_test(pid)
+            .start(&mut pool)
+            .await
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert!(matches!(
+            handle.next_event_with_cancel(&cancel).await.unwrap(),
+            Some(PipelineEvent::Output(PsValue::String(_)))
+        ));
+        cancel.cancel();
+        let err = handle.next_event_with_cancel(&cancel).await.unwrap_err();
+        assert!(matches!(err, PsrpError::Cancelled), "{err:?}");
         drop(handle);
         let _ = pool.close().await;
     }

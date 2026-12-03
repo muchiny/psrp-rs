@@ -1017,3 +1017,43 @@ async fn live_host_write_host_and_read_host() {
 
     let _ = pool.close().await;
 }
+
+/// A partial host (`BufferedHost`) rejects `Read-Host` with a PowerShell-valid
+/// `ErrorRecord` response (`me`), so the server surfaces the error cleanly and
+/// keeps the runspace pool alive for subsequent pipelines.
+#[tokio::test]
+#[ignore = "requires PSRP_INTEGRATION_HOST"]
+async fn live_host_buffered_rejects_read_host_cleanly() {
+    let Some(cfg) = LiveConfig::from_env() else {
+        return;
+    };
+    let client = build_client(&cfg);
+    let host = psrp_rs::BufferedHost::new();
+    let mut pool = psrp_rs::RunspacePoolBuilder::new()
+        .host(Box::new(host.clone()))
+        .open_winrm(&client, &cfg.host)
+        .await
+        .expect("open runspace pool with BufferedHost");
+
+    let res = Pipeline::new("Write-Host 'before-read'; Read-Host 'prompt'")
+        .run_all_streams(&mut pool)
+        .await;
+    // Either the pipeline fails or reports an error on the error stream,
+    // without breaking the runspace pool.
+    let errored = res.is_err() || res.as_ref().is_ok_and(|r| !r.errors.is_empty());
+    assert!(errored, "expected Read-Host rejection, got {res:?}");
+    assert!(
+        host.lines().iter().any(|l| l.contains("before-read")),
+        "expected Write-Host line before Read-Host, got {:?}",
+        host.lines()
+    );
+
+    // Pool must remain healthy and usable afterwards.
+    let out = pool
+        .run_script("42")
+        .await
+        .expect("pool reusable after host error response");
+    assert_eq!(out, vec![PsValue::I32(42)]);
+
+    let _ = pool.close().await;
+}

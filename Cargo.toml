@@ -58,7 +58,8 @@ async-trait = "0.1"
 # in 0.10 and required by MS-PSRP 2.2.2.4 for session-key wrapping.
 # `rand` 0.10 matches `rsa` 0.10 (`rand_core` 0.10), `winrm-rs` 3.0 and `russh`.
 rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
-aes = "0.9"
+# `zeroize` wipes expanded AES-256 round keys on drop even in WinRM-only builds.
+aes = { version = "0.9", features = ["zeroize"] }
 rand = "0.10"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 serde = { version = "1", features = ["derive"], optional = true }

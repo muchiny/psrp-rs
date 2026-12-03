@@ -113,9 +113,7 @@ in the `winrm-rs` 2.0.0 changelog (*Upgrading from 1.x*).
 ### Run a script and collect output
 
 ```rust
-use psrp_rs::{
-    AuthMethod, RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials, WinrmPsrpTransport,
-};
+use psrp_rs::{AuthMethod, RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials};
 
 let client = WinrmClient::new(
     WinrmConfig {
@@ -125,19 +123,37 @@ let client = WinrmClient::new(
     WinrmCredentials::new("administrator", "Passw0rd!", "MYDOMAIN"),
 )?;
 
-let (rpid, creation) = RunspacePool::<WinrmPsrpTransport>::build_creation_fragments(1, 1)?;
-let transport = WinrmPsrpTransport::open(&client, "win-server", &creation).await?;
-let mut pool = RunspacePool::open_from_transport(transport, rpid, 1, 1).await?;
+let mut pool = RunspacePool::open_winrm(&client, "win-server").await?;
 
 let objects = pool
     .run_script("Get-Process | Select-Object -First 5 Name, Id")
     .await?;
 
 for obj in objects {
-    println!("{obj:?}");
+    println!("{obj}");
 }
 
 pool.close().await?;
+```
+
+To configure runspace bounds, a custom `PsHost`, or `ReceiveLimits` **before**
+the opening handshake starts, use `RunspacePoolBuilder`:
+
+```rust
+use psrp_rs::{BufferedHost, ReceiveLimits, RunspacePoolBuilder};
+
+let host = BufferedHost::new();
+let mut pool = RunspacePoolBuilder::new()
+    .min_runspaces(1)
+    .max_runspaces(4)
+    .host(Box::new(host.clone()))
+    .receive_limits(
+        ReceiveLimits::default()
+            .with_max_message_size(16 << 20)
+            .with_max_pipeline_size(256 << 20),
+    )
+    .open_winrm(&client, "win-server")
+    .await?;
 ```
 
 ### Pipeline builder with parameters
@@ -146,25 +162,43 @@ pool.close().await?;
 use psrp_rs::{Command, Pipeline, PsValue};
 
 let result = Pipeline::empty()
-    .add_command(
-        Command::new("Get-Service")
-            .with_parameter("Name", PsValue::String("WinRM".into()))
-    )
-    .add_command(
-        Command::new("Select-Object")
-            .with_parameter("Property", PsValue::String("Status,Name,DisplayName".into()))
-    )
+    .add_command(Command::new("Get-Service").with_param("Name", "WinRM"))
+    .add_command(Command::new("Select-Object").with_param(
+        "Property",
+        vec![PsValue::from("Status"), PsValue::from("Name"), PsValue::from("DisplayName")],
+    ))
     .run_all_streams(&mut pool)
     .await?;
 
 for obj in &result.output {
-    println!("{obj:?}");
+    println!("{obj}");
 }
 for err in result.typed_errors() {
     eprintln!("ERROR: {:?}", err.exception);
 }
 for warn in result.typed_warnings() {
     eprintln!("WARN: {}", warn.message);
+}
+```
+
+### Stream events in real time
+
+```rust
+use psrp_rs::{Pipeline, PipelineEvent};
+use tokio_util::sync::CancellationToken;
+
+let cancel = CancellationToken::new();
+let mut handle = Pipeline::new("1..5 | ForEach-Object { $_; Start-Sleep -Milliseconds 200 }")
+    .start(&mut pool)
+    .await?;
+
+while let Some(event) = handle.next_event_with_cancel(&cancel).await? {
+    match event {
+        PipelineEvent::Output(v) => println!("[out] {v}"),
+        PipelineEvent::Verbose(v) => println!("[verbose] {v}"),
+        PipelineEvent::State(s) => println!("[state] {s:?}"),
+        _ => {}
+    }
 }
 ```
 
@@ -209,29 +243,35 @@ match pool.run_script_with_cancel("Start-Sleep -Seconds 300", cancel).await {
 ### Blocking API
 
 ```rust
-use psrp_rs::{WinrmClient, WinrmConfig, WinrmCredentials, blocking};
+use psrp_rs::{BlockingRunspacePool, WinrmClient, WinrmConfig, WinrmCredentials, blocking};
 
 let client = WinrmClient::new(
     WinrmConfig::https(),
     WinrmCredentials::new("admin", "password", ""),
 )?;
 
+// One-shot helper:
 let objects = blocking::run_script(&client, "win-server", "hostname")?;
 println!("{objects:?}");
+
+// Or keep a pool alive across multiple scripts:
+let mut pool = BlockingRunspacePool::open_winrm(&client, "win-server")?;
+let a = pool.run_script("hostname")?;
+let b = pool.run_script("Get-Date")?;
+pool.close()?;
 ```
 
 ### SSH transport
 
 ```rust
 // Requires: cargo add psrp-rs --features ssh
-use psrp_rs::{RunspacePool, SshConfig, SshAuth, SshPsrpTransport};
+use psrp_rs::{RunspacePool, SshAuth, SshConfig};
 
 // Host-key validation defaults to ~/.ssh/known_hosts (fail-closed).
-let config = SshConfig::new("win-server", "admin", SshAuth::Password("Passw0rd!".into()))
-    .with_port(22);
-let transport = SshPsrpTransport::connect(config).await?;
-
-let mut pool = RunspacePool::open_with_transport(transport).await?;
+// Use SshAuth::Agent (SSH_AUTH_SOCK / Windows OpenSSH agent / Pageant),
+// SshAuth::PrivateKey, or SshAuth::Password.
+let config = SshConfig::new("win-server", "admin", SshAuth::Agent).with_port(22);
+let mut pool = RunspacePool::open_ssh(config).await?;
 let result = pool.run_script("$PSVersionTable").await?;
 pool.close().await?;
 ```

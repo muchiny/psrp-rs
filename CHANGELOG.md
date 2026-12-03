@@ -37,9 +37,9 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   - `RunspacePoolBuilder` configures `min_runspaces`, `max_runspaces`,
     `host(Box<dyn PsHost>)`, `host_arc`, `host_info`, and `receive_limits(...)`
     applied **before** the opening handshake starts.
-  - `PsValue` implements `From<T>` for `&str`, `String`, `bool`, `i8`/`i16`/
-    `i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `Vec<u8>`, `Uuid`,
-    `PsObject`, and `Vec<PsValue>`; `Display` (always rendering
+  - `PsValue` implements `From<T>` for `&str`, `String`, `bool`, `char`,
+    `i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `Vec<u8>`,
+    `&[u8]`, `Uuid`, `PsObject`, and `Vec<PsValue>`; `Display` (always rendering
     `PsValue::SecureString` as `<SecureString>`); and accessors `is_null`,
     `as_u32`, `as_u64`, `as_f64`, `as_list`, `as_dict`, and `as_object`.
   - `Command::with_param` and `Command::with_arg` accept any `impl Into<PsValue>`.
@@ -47,14 +47,40 @@ this project adheres to [Semantic Versioning](https://semver.org/).
     re-exported at crate root) keeps a synchronous runspace pool alive across
     multiple `run_script` / `run_pipeline` calls (`open_winrm`, `open_ssh`,
     `open_with_transport`, `open_with_builder`, `close`).
+  - `BufferedHost::with_max_bytes` caps captured host output (default 16 MiB,
+    `BufferedHost::DEFAULT_MAX_BYTES`) so a chatty server cannot exhaust client
+    memory via `Write-Host`.
   - Executable examples: `examples/winrm_basic.rs`, `examples/ssh_basic.rs`
     (`--features ssh`), and `examples/streaming.rs`.
 - **SSH agent authentication (`SshAuth::Agent`, `ssh` feature)**:
   - Connects via `SSH_AUTH_SOCK` on Unix and the OpenSSH named pipe
     (`\\.\pipe\openssh-ssh-agent`) with fallback to Pageant on Windows.
-  - Iterates `request_identities()` (supporting both public keys and OpenSSH
-    certificates), negotiates `best_supported_rsa_hash()` once for RSA
-    identities, and enforces `SshConfig::connect_timeout` across every step.
+  - Performs best-effort `session-bind@openssh.com` for destination-constrained
+    keys, caps agent identities tried at 64, iterates both public keys and
+    OpenSSH certificates, negotiates RFC 8332 RSA-SHA2 once for RSA identities
+    (refusing silent downgrade to legacy `ssh-rsa` SHA-1), stops early when the
+    server disallows `publickey`, and enforces a finite non-zero
+    `SshConfig::connect_timeout` across every step.
+
+### Fixed / Security
+
+- `*HostResponse` error responses (`me`) now serialize the full PowerShell
+  `ErrorRecord` wire shape expected by `RemoteHostEncoder.DecodeException` /
+  `ErrorRecord.FromPSObjectForRemoting` so rejecting interactive host calls
+  (e.g. `Read-Host` on `BufferedHost`) surfaces a normal `RemoteException`
+  instead of a deserialization fault.
+- Enabled `aes`'s `zeroize` feature directly so expanded AES-256 round keys are
+  wiped on drop in WinRM-only default builds as well as `--features ssh`.
+- Eliminated `SessionKey` clones across `.await` points in `RunspacePool`
+  deferred host response flushing and dropped `SshAuth` secrets before channel
+  and subsystem setup in `SshPsrpTransport::connect`.
+- `RunspacePoolBuilder::open` and `open_from_transport` now close the transport
+  shell if runspace bounds validation fails.
+- Cancellation racing against natural `Completed` / `Disconnected` delivery in
+  `PipelineHandle::next_event_with_cancel` now consistently returns
+  `Err(PsrpError::Cancelled)` instead of silently truncated output, and
+  post-cancel drain messages no longer deplete the cumulative pipeline decode
+  budget.
 
 ## [5.0.0] — 2026-11-15
 

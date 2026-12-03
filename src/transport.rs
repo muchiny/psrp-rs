@@ -965,7 +965,9 @@ impl crate::runspace::RunspacePoolBuilder {
                 min, max, &host_info,
             )?;
         let transport = WinrmPsrpTransport::open(client, host, &creation).await?;
-        self.open_from_transport(transport, rpid).await
+        self.host_info(host_info)
+            .open_from_transport(transport, rpid)
+            .await
     }
 }
 

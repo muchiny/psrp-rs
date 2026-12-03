@@ -11,8 +11,8 @@ use std::env;
 use std::time::Duration;
 
 use psrp_rs::{
-    AuthMethod, BufferedHost, Pipeline, PipelineEvent, ReceiveLimits, RunspacePoolBuilder,
-    WinrmClient, WinrmConfig, WinrmCredentials,
+    AuthMethod, BufferedHost, Pipeline, PipelineEvent, PsrpError, ReceiveLimits,
+    RunspacePoolBuilder, WinrmClient, WinrmConfig, WinrmCredentials,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -60,16 +60,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .start(&mut pool)
     .await?;
 
-    while let Some(event) = handle.next_event_with_cancel(&cancel).await? {
-        match event {
-            PipelineEvent::Output(v) => println!("[out]  {v}"),
-            PipelineEvent::Verbose(v) => println!("[verb] {v}"),
-            PipelineEvent::Warning(v) => eprintln!("[warn] {v}"),
-            PipelineEvent::Error(v) => eprintln!("[err]  {v}"),
-            PipelineEvent::Debug(v) => println!("[dbg]  {v}"),
-            PipelineEvent::Information(v) => println!("[info] {v}"),
-            PipelineEvent::Progress(v) => println!("[prog] {v}"),
-            PipelineEvent::State(s) => println!("[state] {s:?}"),
+    loop {
+        match handle.next_event_with_cancel(&cancel).await {
+            Ok(Some(event)) => match event {
+                PipelineEvent::Output(v) => println!("[out]  {v}"),
+                PipelineEvent::Verbose(v) => println!("[verb] {v}"),
+                PipelineEvent::Warning(v) => eprintln!("[warn] {v}"),
+                PipelineEvent::Error(v) => eprintln!("[err]  {v}"),
+                PipelineEvent::Debug(v) => println!("[dbg]  {v}"),
+                PipelineEvent::Information(v) => println!("[info] {v}"),
+                PipelineEvent::Progress(v) => println!("[prog] {v}"),
+                PipelineEvent::State(s) => println!("[state] {s:?}"),
+            },
+            Ok(None) => break,
+            Err(PsrpError::Cancelled) => {
+                eprintln!("[cancelled] pipeline stopped by timeout");
+                break;
+            }
+            Err(e) => return Err(e.into()),
         }
     }
 
