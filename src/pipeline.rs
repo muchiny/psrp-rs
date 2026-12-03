@@ -584,7 +584,7 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
     /// transparently, and all decoded values are charged against the pool's
     /// [`ReceiveLimits::max_pipeline_size`](crate::ReceiveLimits::max_pipeline_size).
     ///
-    /// If the pipeline was started with [`Pipeline::with_input(true)`], call
+    /// If the pipeline was started with [`Pipeline::with_input`] (`true`), call
     /// [`end_input`](Self::end_input) once all input has been written (or
     /// interleave `write_input` and `next_event` if the remote command emits
     /// output per input object).
