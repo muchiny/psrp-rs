@@ -45,7 +45,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Host call dispatch** -- pluggable `PsHost` trait advertising MS-PSRP §2.2.3.14 `HostInfo` / `HostDefaultData` for real `Write-Host`, `Read-Host`, prompt, and credential callbacks ([#52](https://github.com/muchiny/psrp-rs/issues/52))
 - **Command metadata** -- `Get-Command` introspection via `get_command_metadata`
 - **Bounded input** -- what the server sends is capped (`ReceiveLimits`: message size, memory per pipeline; CLIXML nesting and reference expansion), so a hostile or broken host gets an error, not the client's memory
-- **Shared pool** -- `SharedRunspacePool` for multi-task access behind `Arc<Mutex<_>>`
+- **Concurrent pipelines (`max_runspaces > 1`)** -- `ConcurrentRunspacePool` runs up to `max_runspaces` pipelines simultaneously on one WinRM or SSH session (`ConcurrentRunspacePool::scope` for stack-local `WinrmClient`, `ConcurrentRunspacePool::new` for `'static` / SSH pools) with per-pipeline streaming, cancellation, and non-blocking host callbacks
+- **Shared pool** -- `SharedRunspacePool` for serialized multi-task access behind `Arc<Mutex<_>>`
 - **Blocking wrapper** -- one-shot helpers and reusable `BlockingRunspacePool` for synchronous CLI tools and scripts
 - **SSH transport** -- feature-gated (`--features ssh`) alternative to WinRM via `russh` (password, private key, and SSH agent authentication)
 - **Pure Rust crate** -- `#![forbid(unsafe_code)]`, no C code of its own; the only C in the dependency tree is `ring` (crypto for rustls and `russh`), which needs a C compiler but no system library
@@ -294,7 +295,62 @@ The transport speaks PowerShell's out-of-process protocol over the SSH
 See the [`psrp_rs::ssh` documentation](https://docs.rs/psrp-rs/latest/psrp_rs/ssh/index.html)
 for the protocol and the host-key policies.
 
-### Shared pool for concurrent tasks
+### Concurrent pipelines (`max_runspaces > 1`)
+
+To run multiple PowerShell pipelines in parallel on a single runspace pool,
+open the pool with `max_runspaces > 1` and wrap it in
+`ConcurrentRunspacePool`:
+
+```rust
+use psrp_rs::{ConcurrentRunspacePool, RunspacePoolBuilder};
+
+// Stack-local WinrmClient (`WinrmPsrpTransport<'_>`) — use `scope` (no `'static` needed):
+let pool = RunspacePoolBuilder::new()
+    .min_runspaces(1)
+    .max_runspaces(4)
+    .open_winrm(&client, "win-server")
+    .await?;
+
+let (procs, svcs, host) = ConcurrentRunspacePool::scope(pool, |concurrent| async move {
+    tokio::try_join!(
+        concurrent.run_script("Get-Process | Select-Object -First 5 Name"),
+        concurrent.run_script("Get-Service | Select-Object -First 5 Name"),
+        concurrent.run_script("hostname"),
+    )
+})
+.await??;
+// `scope` closes the runspace pool and server-side shell automatically on exit.
+```
+
+For `'static` transports such as `SshPsrpTransport` (or a `'static`
+`WinrmClient`), `ConcurrentRunspacePool::new` spawns the driver on the Tokio
+runtime and returns a `Clone + Send + Sync + 'static` handle that can move into
+`tokio::spawn` tasks:
+
+```rust
+use psrp_rs::{ConcurrentRunspacePool, RunspacePoolBuilder, SshAuth, SshConfig};
+
+let pool = RunspacePoolBuilder::new()
+    .min_runspaces(1)
+    .max_runspaces(4)
+    .open_ssh(SshConfig::new("win-server", "admin", SshAuth::Agent))
+    .await?;
+
+let concurrent = ConcurrentRunspacePool::new(pool)?;
+let p1 = concurrent.clone();
+let p2 = concurrent.clone();
+let t1 = tokio::spawn(async move { p1.run_script("Get-Date").await });
+let t2 = tokio::spawn(async move { p2.run_script("hostname").await });
+let (date, host) = (t1.await??, t2.await??);
+
+concurrent.close().await?;
+```
+
+Each pipeline acquires one runspace slot (bounded by `max_runspaces`), owns an
+independent `ConcurrentPipelineHandle` (`next_event*`, `write_input`,
+`collect*`), and cancels independently without disturbing sibling pipelines.
+
+### Shared pool (serialized multi-task access)
 
 ```rust
 use psrp_rs::SharedRunspacePool;
@@ -358,7 +414,8 @@ Pool-level parameters:
 | `min_runspaces` | `1` | Minimum number of runspaces the server should maintain |
 | `max_runspaces` | `1` | Maximum concurrent runspaces (controls server-side parallelism) |
 
-Set via `RunspacePool::open_with_options(transport, min, max)` or
+Set via `RunspacePoolBuilder::new().min_runspaces(min).max_runspaces(max)`,
+`RunspacePool::open_with_options(transport, min, max)`, or
 `build_creation_fragments(min, max)` + `open_from_transport(...)`.
 
 What a pool accepts from the server is bounded by
@@ -384,13 +441,13 @@ Passing a limit ends the read with `PsrpError::Fragment` or
 
 ## Roadmap
 
-Everything under [Features](#features) is released; [CHANGELOG.md](CHANGELOG.md)
-has the detail per version. Pipeline input streaming and pool
-disconnect/reconnect, once listed here as planned, have shipped. Still open:
+Everything under [Features](#features) is released (or on `main` for the next
+minor release); [CHANGELOG.md](CHANGELOG.md) has the detail per version.
+Pipeline input streaming, pool disconnect/reconnect, and concurrent pipelines
+(`max_runspaces > 1`), once listed here as planned, have shipped. Still open:
 
 | Item | Status |
 |---|---|
-| Concurrent pipelines (`max_runspaces > 1`) on a single pool | Planned |
 | CLIXML `<Ref>` round-tripping: opt-in `ClixmlGraph` preserving shared identity | Planned |
 
 ## Comparison

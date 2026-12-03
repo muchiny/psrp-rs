@@ -20,11 +20,14 @@ use psrp_rs::fragment::{Reassembler, encode_message};
 use psrp_rs::message::{Destination, MessageType, PsrpMessage};
 use psrp_rs::pipeline::PipelineState;
 use psrp_rs::{
-    Command, Pipeline, PsObject, PsValue, PsrpTransport, Result, RunspacePool, to_clixml,
+    Command, ConcurrentRunspacePool, Pipeline, PsObject, PsValue, PsrpTransport, RecvChunk, Result,
+    RunspacePool, RunspacePoolBuilder, to_clixml,
 };
 use psrp_rs::{PsrpError, RunspacePoolState};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 type PipelineResponder = Box<dyn FnOnce(Uuid, Uuid) -> Vec<Vec<u8>> + Send>;
@@ -37,6 +40,8 @@ pub struct VecTransport {
     pub closed: Arc<Mutex<bool>>,
     pub stopped: Arc<Mutex<bool>>,
     responders: Arc<Mutex<VecDeque<PipelineResponder>>>,
+    concurrent_wait: Arc<AtomicBool>,
+    inbox_notify: Arc<Notify>,
 }
 
 impl VecTransport {
@@ -46,10 +51,12 @@ impl VecTransport {
 
     pub fn push(&self, bytes: Vec<u8>) {
         self.inbox.lock().unwrap().push_back(bytes);
+        self.inbox_notify.notify_one();
     }
 
     pub fn push_front(&self, bytes: Vec<u8>) {
         self.inbox.lock().unwrap().push_front(bytes);
+        self.inbox_notify.notify_one();
     }
 
     /// Queue a responder that produces server chunks once the client sends a
@@ -91,8 +98,33 @@ impl PsrpTransport for VecTransport {
             for chunk in respond(msg.rpid, msg.pid) {
                 inbox.push_back(chunk);
             }
+            drop(inbox);
+            self.inbox_notify.notify_waiters();
         }
         Ok(())
+    }
+
+    fn set_concurrent_mode(&mut self, enabled: bool) {
+        self.concurrent_wait.store(enabled, Ordering::SeqCst);
+        self.inbox_notify.notify_waiters();
+    }
+
+    async fn recv_next_chunk(&mut self) -> Result<RecvChunk> {
+        loop {
+            let notified = self.inbox_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(bytes) = self.inbox.lock().unwrap().pop_front() {
+                return Ok(RecvChunk::Data {
+                    pipeline_id: None,
+                    bytes,
+                });
+            }
+            if !self.concurrent_wait.load(Ordering::SeqCst) {
+                return Err(PsrpError::Protocol("inbox empty".into()));
+            }
+            notified.await;
+        }
     }
 
     async fn recv_chunk(&mut self) -> Result<Vec<u8>> {
@@ -253,6 +285,66 @@ async fn handshake_sends_expected_messages() {
     pool.close().await.unwrap();
     // MS-PSRP closes a runspace pool at the transport layer (no CloseRunspacePool message).
     assert_eq!(transport.sent().len(), 2);
+    assert!(*transport.closed.lock().unwrap());
+}
+
+#[tokio::test]
+async fn concurrent_runspace_pool_runs_two_pipelines_interleaved() {
+    let transport = VecTransport::new();
+    transport.push(encode_message(1, &opened_state_message()));
+    let pool = RunspacePoolBuilder::new()
+        .min_runspaces(1)
+        .max_runspaces(2)
+        .open(transport.clone())
+        .await
+        .unwrap();
+
+    transport.on_pipeline(|rpid, pid| {
+        vec![
+            encode_message(
+                10,
+                &wire_msg_with(
+                    MessageType::PipelineOutput,
+                    "<S>first</S>".into(),
+                    rpid,
+                    pid,
+                ),
+            ),
+            encode_message(
+                11,
+                &pipeline_state_message(PipelineState::Completed, rpid, pid),
+            ),
+        ]
+    });
+    transport.on_pipeline(|rpid, pid| {
+        vec![
+            encode_message(
+                20,
+                &wire_msg_with(
+                    MessageType::PipelineOutput,
+                    "<S>second</S>".into(),
+                    rpid,
+                    pid,
+                ),
+            ),
+            encode_message(
+                21,
+                &pipeline_state_message(PipelineState::Completed, rpid, pid),
+            ),
+        ]
+    });
+
+    let concurrent = ConcurrentRunspacePool::new(pool).unwrap();
+    let (a, b) =
+        tokio::try_join!(concurrent.run_script("one"), concurrent.run_script("two"),).unwrap();
+    let mut got = vec![
+        a[0].as_str().unwrap().to_string(),
+        b[0].as_str().unwrap().to_string(),
+    ];
+    got.sort();
+    assert_eq!(got, vec!["first", "second"]);
+
+    concurrent.close().await.unwrap();
     assert!(*transport.closed.lock().unwrap());
 }
 

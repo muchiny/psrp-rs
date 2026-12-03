@@ -8,6 +8,37 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Concurrent pipelines (`max_runspaces > 1`)**:
+  - New `ConcurrentRunspacePool` and `ConcurrentPipelineHandle` in
+    `psrp_rs::concurrent` (re-exported at crate root), multiplexing up to
+    `max_runspaces` concurrent pipelines over a single WinRM or SSH session
+    while leaving `SharedRunspacePool` untouched for full backwards
+    compatibility.
+  - `ConcurrentRunspacePool::new` spawns a background driver on Tokio for any
+    `'static` transport (`SshPsrpTransport`, `WinrmPsrpTransport<'static>`), and
+    `ConcurrentRunspacePool::scope` drives a pool on the caller's task with no
+    `'static` bound (supporting stack-local `WinrmClient` / `WinrmPsrpTransport<'c>`)
+    and closes the server-side shell automatically on exit.
+  - Enforces `max_runspaces` via a cancellable semaphore (`start_pipeline_with_cancel`),
+    supports per-pipeline input streaming (`write_input` / `end_input`), real-time
+    event streaming (`next_event` / `next_event_with_cancel`), independent
+    single-pipeline cancellation, non-blocking concurrent `PsHost` callbacks,
+    coalesced `request_session_key`, concurrent `get_command_metadata`, and
+    per-pipeline overflow buffering bounded by `ReceiveLimits::max_pipeline_size`
+    to prevent head-of-line deadlocks.
+  - Multi-command transport support: `WinrmPsrpTransport` manages per-command
+    WS-Man `CommandId`s, independent `Receive` long-poll streams, independent
+    `Reassembler`s, and per-command stop signals polled concurrently alongside
+    the pool shell stream; `OutOfProcTransport` / `SshPsrpTransport` keep
+    multiple `<Command PSGuid='…'/>` commands open over one SSH channel while
+    preserving strict stop-and-wait `*Ack` framing and per-command `<Signal>` /
+    `<Close>`.
+  - Backwards-compatible defaulted `PsrpTransport` hooks (`set_concurrent_mode`,
+    `recv_next_chunk`, `signal_stop_pipeline`, `close_pipeline`,
+    `abandon_pipeline_by_id`) and `RecvChunk` enum.
+  - Added executable example `examples/concurrent.rs` and `#[ignore]` live
+    integration tests `live_winrm_concurrent_pipelines` and
+    `live_ssh_concurrent_pipelines`.
 - **Real PowerShell `PsHost` callbacks (`HostInfo`, MS-PSRP §2.2.3.14, #52)**:
   - New types `HostInfo`, `HostDefaultData`, `Coordinates`, `Size`, and
     `ConsoleColor` in `psrp_rs::host` (re-exported at crate root), and

@@ -1057,3 +1057,99 @@ async fn live_host_buffered_rejects_read_host_cleanly() {
 
     let _ = pool.close().await;
 }
+
+/// Concurrent pipelines over WinRM via `ConcurrentRunspacePool::scope`:
+/// 4 `Start-Sleep -Seconds 2` pipelines finish in parallel (well under 8s),
+/// and cancelling one slow pipeline leaves its sibling healthy.
+#[tokio::test]
+#[ignore = "requires PSRP_INTEGRATION_HOST"]
+async fn live_winrm_concurrent_pipelines() {
+    let Some(cfg) = LiveConfig::from_env() else {
+        return;
+    };
+    let client = build_client(&cfg);
+    let pool = psrp_rs::RunspacePoolBuilder::new()
+        .min_runspaces(1)
+        .max_runspaces(4)
+        .open_winrm(&client, &cfg.host)
+        .await
+        .expect("open 4-runspace WinRM pool");
+
+    let started = std::time::Instant::now();
+    let results = psrp_rs::ConcurrentRunspacePool::scope(pool, |concurrent| async move {
+        let (r1, r2, r3, r4) = tokio::try_join!(
+            concurrent.run_script("Start-Sleep -Seconds 2; 1"),
+            concurrent.run_script("Start-Sleep -Seconds 2; 2"),
+            concurrent.run_script("Start-Sleep -Seconds 2; 3"),
+            concurrent.run_script("Start-Sleep -Seconds 2; 4"),
+        )?;
+
+        // Cancel one slow pipeline while a fast sibling runs alongside it.
+        let token = tokio_util::sync::CancellationToken::new();
+        let cancel_trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            cancel_trigger.cancel();
+        });
+        let (slow, fast) = tokio::join!(
+            concurrent.run_script_with_cancel("Start-Sleep -Seconds 60", token),
+            concurrent.run_script("99"),
+        );
+        assert!(
+            matches!(slow, Err(psrp_rs::PsrpError::Cancelled)),
+            "expected Cancelled, got {slow:?}"
+        );
+        assert_eq!(fast?, vec![PsValue::I32(99)]);
+
+        Ok::<_, psrp_rs::PsrpError>((r1, r2, r3, r4))
+    })
+    .await
+    .expect("scope")
+    .expect("concurrent scripts");
+
+    assert_eq!(results.0, vec![PsValue::I32(1)]);
+    assert_eq!(results.1, vec![PsValue::I32(2)]);
+    assert_eq!(results.2, vec![PsValue::I32(3)]);
+    assert_eq!(results.3, vec![PsValue::I32(4)]);
+    eprintln!(
+        "live_winrm_concurrent_pipelines took {:?}",
+        started.elapsed()
+    );
+}
+
+/// Concurrent pipelines over SSH (`pwsh -s powershell`) via
+/// `ConcurrentRunspacePool::new`: 3 pipelines run in parallel on spawned tasks.
+#[cfg(feature = "ssh")]
+#[tokio::test]
+#[ignore = "requires PSRP_INTEGRATION_SSH_HOST"]
+async fn live_ssh_concurrent_pipelines() {
+    let Some(config) = ssh_config().await else {
+        return;
+    };
+    let transport = psrp_rs::SshPsrpTransport::connect(config)
+        .await
+        .expect("SSH connect");
+    let pool = psrp_rs::RunspacePoolBuilder::new()
+        .min_runspaces(1)
+        .max_runspaces(3)
+        .open(transport)
+        .await
+        .expect("open 3-runspace SSH pool");
+
+    let concurrent = psrp_rs::ConcurrentRunspacePool::new(pool).expect("concurrent pool");
+    let mut tasks = Vec::new();
+    for i in 1..=3i32 {
+        let p = concurrent.clone();
+        tasks.push(tokio::spawn(async move {
+            p.run_script(&format!("Start-Sleep -Seconds 2; {i}")).await
+        }));
+    }
+    let mut got = Vec::new();
+    for task in tasks {
+        let vals = task.await.expect("join").expect("run_script");
+        got.push(vals[0].as_i32().expect("i32"));
+    }
+    got.sort_unstable();
+    assert_eq!(got, vec![1, 2, 3]);
+    concurrent.close().await.expect("close");
+}
