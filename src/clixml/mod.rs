@@ -201,8 +201,12 @@ impl PsValue {
         }
     }
 
-    /// Get an `i32` if this value is one of the signed integer variants,
-    /// lossily narrowing where necessary.
+    /// Get an `i32` if this value is a supported integer variant (`I8`, `I16`,
+    /// `I32`, `I64`, `U8`, `U16`, or `U32`) that fits in `i32` without
+    /// overflow.
+    ///
+    /// Returns `None` for values outside `i32::MIN..=i32::MAX`, for `U64`,
+    /// and for non-integer variants.
     #[must_use]
     pub fn as_i32(&self) -> Option<i32> {
         match self {
@@ -497,5 +501,796 @@ mod tests {
             assert_eq!(printed.matches("<redacted>").count(), 3, "{printed}");
             assert!(printed.contains("alice"), "{printed}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod serde_tests {
+    use std::fmt;
+    use std::vec::IntoIter;
+
+    use serde::de::{
+        self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
+    };
+    use serde::ser::{
+        self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple,
+    };
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct TestError(String);
+
+    impl fmt::Display for TestError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for TestError {}
+
+    impl ser::Error for TestError {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    impl de::Error for TestError {
+        fn custom<T: fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Value {
+        Bool(bool),
+        I8(i8),
+        I16(i16),
+        I32(i32),
+        I64(i64),
+        U8(u8),
+        U16(u16),
+        U32(u32),
+        U64(u64),
+        F32(f32),
+        F64(f64),
+        Char(char),
+        Str(String),
+        Bytes(Vec<u8>),
+        Option(Option<Box<Self>>),
+        Seq(Vec<Self>),
+        Map(Vec<(Self, Self)>),
+        Enum {
+            variant: String,
+            payload: Option<Box<Self>>,
+        },
+    }
+
+    #[derive(Clone, Copy)]
+    struct ValueSerializer {
+        human_readable: bool,
+    }
+
+    impl ser::Serializer for ValueSerializer {
+        type Ok = Value;
+        type Error = TestError;
+        type SerializeSeq = SeqSer;
+        type SerializeTuple = SeqSer;
+        type SerializeTupleStruct = Impossible<Value, TestError>;
+        type SerializeTupleVariant = Impossible<Value, TestError>;
+        type SerializeMap = MapSer;
+        type SerializeStruct = StructSer;
+        type SerializeStructVariant = Impossible<Value, TestError>;
+
+        fn is_human_readable(&self) -> bool {
+            self.human_readable
+        }
+
+        fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::Bool(v))
+        }
+
+        fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::I8(v))
+        }
+
+        fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::I16(v))
+        }
+
+        fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::I32(v))
+        }
+
+        fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::I64(v))
+        }
+
+        fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::U8(v))
+        }
+
+        fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::U16(v))
+        }
+
+        fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::U32(v))
+        }
+
+        fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::U64(v))
+        }
+
+        fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::F32(v))
+        }
+
+        fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::F64(v))
+        }
+
+        fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::Char(v))
+        }
+
+        fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::Str(v.to_owned()))
+        }
+
+        fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::Bytes(v.to_vec()))
+        }
+
+        fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::Option(None))
+        }
+
+        fn serialize_some<T>(self, value: &T) -> Result<Self::Ok, Self::Error>
+        where
+            T: ?Sized + Serialize,
+        {
+            Ok(Value::Option(Some(Box::new(value.serialize(self)?))))
+        }
+
+        fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+            Err(ser::Error::custom("unit is not supported"))
+        }
+
+        fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok, Self::Error> {
+            Err(ser::Error::custom("unit struct is not supported"))
+        }
+
+        fn serialize_unit_variant(
+            self,
+            _name: &'static str,
+            _variant_index: u32,
+            variant: &'static str,
+        ) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::Enum {
+                variant: variant.to_owned(),
+                payload: None,
+            })
+        }
+
+        fn serialize_newtype_struct<T>(
+            self,
+            _name: &'static str,
+            value: &T,
+        ) -> Result<Self::Ok, Self::Error>
+        where
+            T: ?Sized + Serialize,
+        {
+            value.serialize(self)
+        }
+
+        fn serialize_newtype_variant<T>(
+            self,
+            _name: &'static str,
+            _variant_index: u32,
+            variant: &'static str,
+            value: &T,
+        ) -> Result<Self::Ok, Self::Error>
+        where
+            T: ?Sized + Serialize,
+        {
+            Ok(Value::Enum {
+                variant: variant.to_owned(),
+                payload: Some(Box::new(value.serialize(self)?)),
+            })
+        }
+
+        fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+            Ok(SeqSer {
+                items: Vec::with_capacity(len.unwrap_or(0)),
+                human_readable: self.human_readable,
+            })
+        }
+
+        fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+            Ok(SeqSer {
+                items: Vec::with_capacity(len),
+                human_readable: self.human_readable,
+            })
+        }
+
+        fn serialize_tuple_struct(
+            self,
+            _name: &'static str,
+            _len: usize,
+        ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+            Err(ser::Error::custom("tuple struct is not supported"))
+        }
+
+        fn serialize_tuple_variant(
+            self,
+            _name: &'static str,
+            _variant_index: u32,
+            _variant: &'static str,
+            _len: usize,
+        ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+            Err(ser::Error::custom("tuple variant is not supported"))
+        }
+
+        fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+            Ok(MapSer {
+                entries: Vec::with_capacity(len.unwrap_or(0)),
+                pending_key: None,
+                human_readable: self.human_readable,
+            })
+        }
+
+        fn serialize_struct(
+            self,
+            _name: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStruct, Self::Error> {
+            Ok(StructSer {
+                fields: Vec::with_capacity(len),
+                human_readable: self.human_readable,
+            })
+        }
+
+        fn serialize_struct_variant(
+            self,
+            _name: &'static str,
+            _variant_index: u32,
+            _variant: &'static str,
+            _len: usize,
+        ) -> Result<Self::SerializeStructVariant, Self::Error> {
+            Err(ser::Error::custom("struct variant is not supported"))
+        }
+    }
+
+    struct SeqSer {
+        items: Vec<Value>,
+        human_readable: bool,
+    }
+
+    impl SerializeSeq for SeqSer {
+        type Ok = Value;
+        type Error = TestError;
+
+        fn serialize_element<T>(&mut self, value: &T) -> Result<(), Self::Error>
+        where
+            T: ?Sized + Serialize,
+        {
+            self.items.push(value.serialize(ValueSerializer {
+                human_readable: self.human_readable,
+            })?);
+            Ok(())
+        }
+
+        fn end(self) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::Seq(self.items))
+        }
+    }
+
+    impl SerializeTuple for SeqSer {
+        type Ok = Value;
+        type Error = TestError;
+
+        fn serialize_element<T>(&mut self, value: &T) -> Result<(), Self::Error>
+        where
+            T: ?Sized + Serialize,
+        {
+            SerializeSeq::serialize_element(self, value)
+        }
+
+        fn end(self) -> Result<Self::Ok, Self::Error> {
+            SerializeSeq::end(self)
+        }
+    }
+
+    struct MapSer {
+        entries: Vec<(Value, Value)>,
+        pending_key: Option<Value>,
+        human_readable: bool,
+    }
+
+    impl SerializeMap for MapSer {
+        type Ok = Value;
+        type Error = TestError;
+
+        fn serialize_key<T>(&mut self, key: &T) -> Result<(), Self::Error>
+        where
+            T: ?Sized + Serialize,
+        {
+            self.pending_key = Some(key.serialize(ValueSerializer {
+                human_readable: self.human_readable,
+            })?);
+            Ok(())
+        }
+
+        fn serialize_value<T>(&mut self, value: &T) -> Result<(), Self::Error>
+        where
+            T: ?Sized + Serialize,
+        {
+            let key = self
+                .pending_key
+                .take()
+                .ok_or_else(|| ser::Error::custom("serialize_value before serialize_key"))?;
+            let val = value.serialize(ValueSerializer {
+                human_readable: self.human_readable,
+            })?;
+            self.entries.push((key, val));
+            Ok(())
+        }
+
+        fn end(self) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::Map(self.entries))
+        }
+    }
+
+    struct StructSer {
+        fields: Vec<(Value, Value)>,
+        human_readable: bool,
+    }
+
+    impl SerializeStruct for StructSer {
+        type Ok = Value;
+        type Error = TestError;
+
+        fn serialize_field<T>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error>
+        where
+            T: ?Sized + Serialize,
+        {
+            let val = value.serialize(ValueSerializer {
+                human_readable: self.human_readable,
+            })?;
+            self.fields.push((Value::Str(key.to_owned()), val));
+            Ok(())
+        }
+
+        fn end(self) -> Result<Self::Ok, Self::Error> {
+            Ok(Value::Map(self.fields))
+        }
+    }
+
+    struct ValueDe {
+        value: Value,
+        human_readable: bool,
+    }
+
+    impl ValueDe {
+        const fn new(value: Value, human_readable: bool) -> Self {
+            Self {
+                value,
+                human_readable,
+            }
+        }
+    }
+
+    impl<'de> de::Deserializer<'de> for ValueDe {
+        type Error = TestError;
+
+        fn is_human_readable(&self) -> bool {
+            self.human_readable
+        }
+
+        fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where
+            V: Visitor<'de>,
+        {
+            match self.value {
+                Value::Bool(v) => visitor.visit_bool(v),
+                Value::I8(v) => visitor.visit_i8(v),
+                Value::I16(v) => visitor.visit_i16(v),
+                Value::I32(v) => visitor.visit_i32(v),
+                Value::I64(v) => visitor.visit_i64(v),
+                Value::U8(v) => visitor.visit_u8(v),
+                Value::U16(v) => visitor.visit_u16(v),
+                Value::U32(v) => visitor.visit_u32(v),
+                Value::U64(v) => visitor.visit_u64(v),
+                Value::F32(v) => visitor.visit_f32(v),
+                Value::F64(v) => visitor.visit_f64(v),
+                Value::Char(v) => visitor.visit_char(v),
+                Value::Str(v) => visitor.visit_string(v),
+                Value::Bytes(v) => visitor.visit_byte_buf(v),
+                Value::Option(None) => visitor.visit_none(),
+                Value::Option(Some(v)) => visitor.visit_some(Self::new(*v, self.human_readable)),
+                Value::Seq(items) => visitor.visit_seq(SeqDe {
+                    items: items.into_iter(),
+                    human_readable: self.human_readable,
+                }),
+                Value::Map(entries) => visitor.visit_map(MapDe {
+                    entries: entries.into_iter(),
+                    pending_value: None,
+                    human_readable: self.human_readable,
+                }),
+                Value::Enum { variant, payload } => visitor.visit_enum(EnumDe {
+                    variant,
+                    payload,
+                    human_readable: self.human_readable,
+                }),
+            }
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    struct SeqDe {
+        items: IntoIter<Value>,
+        human_readable: bool,
+    }
+
+    impl<'de> SeqAccess<'de> for SeqDe {
+        type Error = TestError;
+
+        fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+        where
+            T: DeserializeSeed<'de>,
+        {
+            match self.items.next() {
+                Some(v) => seed
+                    .deserialize(ValueDe::new(v, self.human_readable))
+                    .map(Some),
+                None => Ok(None),
+            }
+        }
+    }
+
+    struct MapDe {
+        entries: IntoIter<(Value, Value)>,
+        pending_value: Option<Value>,
+        human_readable: bool,
+    }
+
+    impl<'de> MapAccess<'de> for MapDe {
+        type Error = TestError;
+
+        fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+        where
+            K: DeserializeSeed<'de>,
+        {
+            match self.entries.next() {
+                Some((k, v)) => {
+                    self.pending_value = Some(v);
+                    seed.deserialize(ValueDe::new(k, self.human_readable))
+                        .map(Some)
+                }
+                None => Ok(None),
+            }
+        }
+
+        fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+        where
+            V: DeserializeSeed<'de>,
+        {
+            let v = self
+                .pending_value
+                .take()
+                .ok_or_else(|| de::Error::custom("next_value_seed called before next_key_seed"))?;
+            seed.deserialize(ValueDe::new(v, self.human_readable))
+        }
+    }
+
+    struct EnumDe {
+        variant: String,
+        payload: Option<Box<Value>>,
+        human_readable: bool,
+    }
+
+    impl<'de> EnumAccess<'de> for EnumDe {
+        type Error = TestError;
+        type Variant = VariantDe;
+
+        fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error>
+        where
+            V: DeserializeSeed<'de>,
+        {
+            let variant =
+                seed.deserialize(ValueDe::new(Value::Str(self.variant), self.human_readable))?;
+            Ok((
+                variant,
+                VariantDe {
+                    payload: self.payload,
+                    human_readable: self.human_readable,
+                },
+            ))
+        }
+    }
+
+    struct VariantDe {
+        payload: Option<Box<Value>>,
+        human_readable: bool,
+    }
+
+    impl<'de> VariantAccess<'de> for VariantDe {
+        type Error = TestError;
+
+        fn unit_variant(self) -> Result<(), Self::Error> {
+            if self.payload.is_none() {
+                Ok(())
+            } else {
+                Err(de::Error::custom("expected unit variant"))
+            }
+        }
+
+        fn newtype_variant_seed<T>(self, seed: T) -> Result<T::Value, Self::Error>
+        where
+            T: DeserializeSeed<'de>,
+        {
+            let value = self
+                .payload
+                .ok_or_else(|| de::Error::custom("expected newtype variant payload"))?;
+            seed.deserialize(ValueDe::new(*value, self.human_readable))
+        }
+
+        fn tuple_variant<V>(self, _len: usize, _visitor: V) -> Result<V::Value, Self::Error>
+        where
+            V: Visitor<'de>,
+        {
+            Err(de::Error::custom("tuple variants are not supported"))
+        }
+
+        fn struct_variant<V>(
+            self,
+            _fields: &'static [&'static str],
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error>
+        where
+            V: Visitor<'de>,
+        {
+            Err(de::Error::custom("struct variants are not supported"))
+        }
+    }
+
+    fn to_value<T: Serialize>(value: &T, human_readable: bool) -> Value {
+        value
+            .serialize(ValueSerializer { human_readable })
+            .expect("serialize")
+    }
+
+    fn from_value<T: for<'de> Deserialize<'de>>(
+        value: Value,
+        human_readable: bool,
+    ) -> Result<T, TestError> {
+        T::deserialize(ValueDe::new(value, human_readable))
+    }
+
+    fn roundtrip<T>(value: &T, human_readable: bool) -> T
+    where
+        T: Serialize + for<'de> Deserialize<'de>,
+    {
+        from_value(to_value(value, human_readable), human_readable).expect("round-trip")
+    }
+
+    /// Exhaustive match over every [`PsValue`] variant so adding a variant
+    /// forces updating [`all_ps_value_variants_roundtrip`].
+    fn variant_tag(value: &PsValue) -> &'static str {
+        match value {
+            PsValue::Null => "Null",
+            PsValue::Bool(_) => "Bool",
+            PsValue::I8(_) => "I8",
+            PsValue::U8(_) => "U8",
+            PsValue::I16(_) => "I16",
+            PsValue::U16(_) => "U16",
+            PsValue::I32(_) => "I32",
+            PsValue::U32(_) => "U32",
+            PsValue::I64(_) => "I64",
+            PsValue::U64(_) => "U64",
+            PsValue::F32(_) => "F32",
+            PsValue::Double(_) => "Double",
+            PsValue::Decimal(_) => "Decimal",
+            PsValue::Char(_) => "Char",
+            PsValue::String(_) => "String",
+            PsValue::Bytes(_) => "Bytes",
+            PsValue::DateTime(_) => "DateTime",
+            PsValue::Duration(_) => "Duration",
+            PsValue::Guid(_) => "Guid",
+            PsValue::Version(_) => "Version",
+            PsValue::Uri(_) => "Uri",
+            PsValue::Xml(_) => "Xml",
+            PsValue::ScriptBlock(_) => "ScriptBlock",
+            PsValue::SecureString(_) => "SecureString",
+            PsValue::List(_) => "List",
+            PsValue::Dict(_) => "Dict",
+            PsValue::Object(_) => "Object",
+        }
+    }
+
+    #[test]
+    fn all_ps_value_variants_roundtrip() {
+        let guid = Uuid::from_bytes([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA,
+            0xDC, 0xFE,
+        ]);
+        let mut inner = PsObject::new()
+            .with("k", PsValue::String("v".into()))
+            .with_type_names(["System.Object"]);
+        inner.to_string = Some("inner-display".into());
+
+        let cases = [
+            PsValue::Null,
+            PsValue::Bool(true),
+            PsValue::Bool(false),
+            PsValue::I8(-42),
+            PsValue::U8(200),
+            PsValue::I16(-12_345),
+            PsValue::U16(54_321),
+            PsValue::I32(-1_234_567),
+            PsValue::U32(3_000_000_000),
+            PsValue::I64(-9_876_543_210),
+            PsValue::U64(12_345_678_901_234),
+            PsValue::F32(1.5),
+            PsValue::Double(-2.25),
+            PsValue::Decimal("12345.6789".into()),
+            PsValue::Char('é'),
+            PsValue::String("hello\r\n🌍".into()),
+            PsValue::Bytes(vec![0, 1, 127, 255]),
+            PsValue::DateTime("2026-11-15T12:34:56Z".into()),
+            PsValue::Duration("PT1H30M".into()),
+            PsValue::Guid(guid),
+            PsValue::Version("7.6.7".into()),
+            PsValue::Uri("https://example.invalid/psrp".into()),
+            PsValue::Xml("<root attr=\"1\"/>".into()),
+            PsValue::ScriptBlock("Get-Process | Select-Object -First 1".into()),
+            PsValue::SecureString("YWJjZGVm".into()),
+            PsValue::List(vec![PsValue::Null, PsValue::I32(7), PsValue::Bool(true)]),
+            PsValue::Dict(vec![
+                (PsValue::String("first".into()), PsValue::I32(1)),
+                (PsValue::I32(2), PsValue::Bytes(vec![9, 8])),
+            ]),
+            PsValue::Object(inner),
+        ];
+
+        let mut seen = std::collections::BTreeSet::new();
+        for value in &cases {
+            seen.insert(variant_tag(value));
+            assert_eq!(roundtrip(value, true), *value, "human-readable: {value:?}");
+            assert_eq!(roundtrip(value, false), *value, "binary: {value:?}");
+        }
+        assert_eq!(seen.len(), 27, "expected all 27 PsValue variants");
+    }
+
+    #[test]
+    fn special_floats_roundtrip() {
+        for human_readable in [true, false] {
+            let PsValue::F32(pos_inf) = roundtrip(&PsValue::F32(f32::INFINITY), human_readable)
+            else {
+                panic!("expected F32");
+            };
+            assert!(pos_inf.is_infinite() && pos_inf.is_sign_positive());
+
+            let PsValue::F32(neg_inf) = roundtrip(&PsValue::F32(f32::NEG_INFINITY), human_readable)
+            else {
+                panic!("expected F32");
+            };
+            assert!(neg_inf.is_infinite() && neg_inf.is_sign_negative());
+
+            let PsValue::F32(nan32) = roundtrip(&PsValue::F32(f32::NAN), human_readable) else {
+                panic!("expected F32");
+            };
+            assert!(nan32.is_nan());
+
+            let PsValue::Double(pos_inf64) =
+                roundtrip(&PsValue::Double(f64::INFINITY), human_readable)
+            else {
+                panic!("expected Double");
+            };
+            assert!(pos_inf64.is_infinite() && pos_inf64.is_sign_positive());
+
+            let PsValue::Double(neg_inf64) =
+                roundtrip(&PsValue::Double(f64::NEG_INFINITY), human_readable)
+            else {
+                panic!("expected Double");
+            };
+            assert!(neg_inf64.is_infinite() && neg_inf64.is_sign_negative());
+
+            let PsValue::Double(nan64) = roundtrip(&PsValue::Double(f64::NAN), human_readable)
+            else {
+                panic!("expected Double");
+            };
+            assert!(nan64.is_nan());
+        }
+    }
+
+    #[test]
+    fn ps_object_roundtrip_preserves_metadata_and_property_order() {
+        let guid = Uuid::from_bytes([0xAA; 16]);
+        let nested_without_to_string = PsObject::new()
+            .with("flag", PsValue::Bool(true))
+            .with_type_names(["Nested.Type"]);
+
+        let mut obj = PsObject::new()
+            .with("zebra", PsValue::I32(1))
+            .with("alpha", PsValue::String("a".into()))
+            .with("middle", PsValue::SecureString("c2VjcmV0".into()))
+            .with("id", PsValue::Guid(guid))
+            .with("raw", PsValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]))
+            .with(
+                "items",
+                PsValue::List(vec![PsValue::U8(1), PsValue::String("two".into())]),
+            )
+            .with(
+                "map",
+                PsValue::Dict(vec![(PsValue::String("k".into()), PsValue::I64(99))]),
+            )
+            .with("child", PsValue::Object(nested_without_to_string))
+            .with_type_names(["Custom.Record", "System.Object"]);
+        obj.to_string = Some("Custom.Record(display)".into());
+
+        for human_readable in [true, false] {
+            let decoded = roundtrip(&obj, human_readable);
+            assert_eq!(decoded, obj);
+            assert_eq!(decoded.type_names, ["Custom.Record", "System.Object"]);
+            assert_eq!(decoded.to_string.as_deref(), Some("Custom.Record(display)"));
+            let keys: Vec<&str> = decoded.properties.keys().map(String::as_str).collect();
+            assert_eq!(
+                keys,
+                [
+                    "zebra", "alpha", "middle", "id", "raw", "items", "map", "child"
+                ]
+            );
+            let Some(PsValue::Object(child)) = decoded.get("child") else {
+                panic!("expected nested object");
+            };
+            assert_eq!(child.to_string, None);
+        }
+    }
+
+    #[test]
+    fn deserialize_rejects_malformed_inputs() {
+        let unknown_variant = Value::Enum {
+            variant: "UnknownVariant".into(),
+            payload: None,
+        };
+        assert!(from_value::<PsValue>(unknown_variant, true).is_err());
+
+        let wrong_payload = Value::Enum {
+            variant: "I32".into(),
+            payload: Some(Box::new(Value::Str("not-an-int".into()))),
+        };
+        assert!(from_value::<PsValue>(wrong_payload, true).is_err());
+
+        let unit_with_payload = Value::Enum {
+            variant: "Null".into(),
+            payload: Some(Box::new(Value::Bool(true))),
+        };
+        assert!(from_value::<PsValue>(unit_with_payload, true).is_err());
+
+        let newtype_without_payload = Value::Enum {
+            variant: "Bool".into(),
+            payload: None,
+        };
+        assert!(from_value::<PsValue>(newtype_without_payload, true).is_err());
+
+        let bad_guid_str = Value::Enum {
+            variant: "Guid".into(),
+            payload: Some(Box::new(Value::Str("not-a-uuid".into()))),
+        };
+        assert!(from_value::<PsValue>(bad_guid_str, true).is_err());
+
+        let bad_guid_bytes = Value::Enum {
+            variant: "Guid".into(),
+            payload: Some(Box::new(Value::Bytes(vec![1, 2, 3]))),
+        };
+        assert!(from_value::<PsValue>(bad_guid_bytes, false).is_err());
     }
 }

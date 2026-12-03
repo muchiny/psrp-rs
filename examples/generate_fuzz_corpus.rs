@@ -92,7 +92,9 @@ const PIPELINE_STATE_COMPLETED: &str =
 
 const ERROR_RECORD: &str = r#"<Obj RefId="0"><TN RefId="0"><T>System.Management.Automation.ErrorRecord</T><T>System.Object</T></TN><ToString>boom</ToString><MS><Obj N="Exception" RefId="1"><TN RefId="1"><T>System.Exception</T></TN><ToString>boom</ToString><MS><S N="Message">boom</S><Nil N="InnerException"/></MS></Obj><Nil N="TargetObject"/><S N="FullyQualifiedErrorId">Microsoft.PowerShell.Commands.WriteErrorException</S><Obj N="InvocationInfo" RefId="2"><MS><S N="MyCommand">Write-Error</S><I32 N="ScriptLineNumber">1</I32><S N="Line">Write-Error boom</S></MS></Obj><Obj N="CategoryInfo" RefId="3"><MS><I32 N="Category">7</I32><S N="Reason">WriteErrorException</S><S N="TargetName"></S></MS></Obj></MS></Obj>"#;
 
-const PROGRESS_RECORD: &str = r#"<Obj RefId="0"><MS><I64 N="SourceId">1</I64><Obj N="Record" RefId="1"><MS><S N="Activity">Copying</S><I32 N="ActivityId">0</I32><S N="StatusDescription">42%</S><I32 N="PercentComplete">42</I32><I32 N="SecondsRemaining">-1</I32><I32 N="RecordType">0</I32></MS></Obj></MS></Obj>"#;
+// MS-PSRP §2.2.2.25 (`PROGRESS_RECORD`): all fields sit at the root `<MS>`,
+// with `Type` encoded as a .NET `ProgressRecordType` enum `<Obj>`.
+const PROGRESS_RECORD: &str = r#"<Obj RefId="0"><MS><S N="Activity">Copying</S><I32 N="ActivityId">0</I32><S N="StatusDescription">42%</S><S N="CurrentOperation">file.txt</S><I32 N="ParentActivityId">-1</I32><I32 N="PercentComplete">42</I32><I32 N="SecondsRemaining">-1</I32><Obj N="Type" RefId="1"><TN RefId="0"><T>System.Management.Automation.ProgressRecordType</T><T>System.Enum</T><T>System.ValueType</T><T>System.Object</T></TN><ToString>Processing</ToString><I32>0</I32></Obj></MS></Obj>"#;
 
 const INFORMATION_RECORD: &str = r#"<Obj RefId="0"><TN RefId="0"><T>System.Management.Automation.InformationRecord</T></TN><MS><S N="MessageData">hello</S><S N="Source">Write-Host</S><Obj N="Tags" RefId="1"><LST><S>PSHOST</S></LST></Obj><DT N="TimeGenerated">2026-01-01T00:00:00.0000000+00:00</DT></MS></Obj>"#;
 

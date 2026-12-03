@@ -1,12 +1,13 @@
 #![no_main]
 //! Layer 2: fixed-point check over *unrestricted* values.
 //!
-//! Exact round-tripping is not guaranteed for every `PsValue` (a
-//! `<ToString>` is written but not read back, `<D>` is trimmed, and a
-//! string that already looks like a `_xHHHH_` escape is ambiguous). What
-//! *is* guaranteed is that the codec settles: decoding, re-encoding and
-//! decoding again must produce the same value. A codec that keeps
-//! mutating a value on every hop corrupts data on a long-lived pipeline.
+//! Exact round-tripping is not guaranteed for every `PsValue` (`<D>` is
+//! trimmed, non-BMP `PsValue::Char` values are written as U+FFFD, bare
+//! containers are wrapped under `_value`, and an explicit `_value`
+//! property renders as a bare child). What *is* guaranteed is that the
+//! codec settles: decoding, re-encoding and decoding again must produce
+//! the same value. A codec that keeps mutating a value on every hop
+//! corrupts data on a long-lived pipeline.
 
 use libfuzzer_sys::fuzz_target;
 use psrp_fuzz::{ArbValue, eq_lossy};

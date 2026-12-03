@@ -55,10 +55,9 @@ pub struct ArbValue(pub PsValue);
 ///   `[char]` is one UTF-16 unit on the wire;
 /// * `PsValue::Decimal` bodies never start or end with whitespace,
 ///   because the decoder trims `<D>`;
-/// * objects never carry a `to_string` (the encoder writes `<ToString>`,
-///   the decoder drops it) nor a `_value` property holding a *scalar*
-///   (the encoder renders `_value` as a bare child, and the decoder only
-///   picks bare children back up for `<LST>` and `<DCT>`).
+/// * objects never carry a `_value` property, because the encoder renders
+///   `_value` as a bare child rather than a named `<MS>` property. `to_string`
+///   is generated and checked on round-trip now that `<ToString>` is decoded.
 #[derive(Debug)]
 pub struct SafeValue(pub PsValue);
 
@@ -95,7 +94,7 @@ fn gen_value(u: &mut Unstructured<'_>, depth: u32, safe: bool) -> ArbResult<PsVa
     // Below the depth budget (or once the input is exhausted) only
     // scalars are produced, which keeps generation total.
     let scalars_only = depth == 0 || u.is_empty();
-    let last = if scalars_only { 22 } else { 25 };
+    let last = if scalars_only { 23 } else { 26 };
     Ok(match u.int_in_range(0..=last)? {
         0 => PsValue::Null,
         1 => PsValue::Bool(u.arbitrary()?),
@@ -120,7 +119,8 @@ fn gen_value(u: &mut Unstructured<'_>, depth: u32, safe: bool) -> ArbResult<PsVa
         20 => PsValue::Uri(gen_string(u, safe)?),
         21 => PsValue::Xml(gen_string(u, safe)?),
         22 => PsValue::ScriptBlock(gen_string(u, safe)?),
-        23 => {
+        23 => PsValue::SecureString(gen_string(u, safe)?),
+        24 => {
             let n = u.int_in_range(0..=4usize)?;
             let mut items = Vec::with_capacity(n);
             for _ in 0..n {
@@ -128,11 +128,14 @@ fn gen_value(u: &mut Unstructured<'_>, depth: u32, safe: bool) -> ArbResult<PsVa
             }
             PsValue::List(items)
         }
-        24 => {
+        25 => {
             let n = u.int_in_range(0..=3usize)?;
             let mut entries = Vec::with_capacity(n);
             for _ in 0..n {
-                entries.push((gen_value(u, depth - 1, safe)?, gen_value(u, depth - 1, safe)?));
+                entries.push((
+                    gen_value(u, depth - 1, safe)?,
+                    gen_value(u, depth - 1, safe)?,
+                ));
             }
             PsValue::Dict(entries)
         }
@@ -178,7 +181,7 @@ fn gen_object(u: &mut Unstructured<'_>, depth: u32, safe: bool) -> ArbResult<PsO
         obj.properties.insert(name, gen_value(u, depth - 1, safe)?);
     }
 
-    if !safe && u.arbitrary()? {
+    if u.arbitrary()? {
         obj.to_string = Some(gen_string(u, safe)?);
     }
 
@@ -215,6 +218,7 @@ pub fn normalize(value: &PsValue) -> PsValue {
         PsValue::Object(obj) => {
             let mut out = PsObject::new();
             out.type_names.clone_from(&obj.type_names);
+            out.to_string.clone_from(&obj.to_string);
             for (k, v) in &obj.properties {
                 out.properties.insert(k.clone(), normalize(v));
             }
@@ -235,11 +239,6 @@ fn wrap(inner: PsValue) -> PsValue {
 /// `f64::NAN != f64::NAN`, but `NaN` *does* survive the codec (the
 /// encoder writes `NaN`, the decoder parses it back), so plain
 /// `PartialEq` would report a false round-trip failure.
-///
-/// `PsObject::to_string` is deliberately **not** compared: the encoder
-/// writes `<ToString>` and the decoder never reads it back, so it can
-/// only ever differ. That makes this comparison strictly weaker than
-/// `PartialEq` — it can miss a bug, never invent one.
 #[must_use]
 pub fn eq_lossy(a: &PsValue, b: &PsValue) -> bool {
     match (a, b) {
@@ -256,6 +255,7 @@ pub fn eq_lossy(a: &PsValue, b: &PsValue) -> bool {
         }
         (PsValue::Object(x), PsValue::Object(y)) => {
             x.type_names == y.type_names
+                && x.to_string == y.to_string
                 && x.properties.len() == y.properties.len()
                 && x.properties
                     .iter()
