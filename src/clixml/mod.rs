@@ -266,6 +266,263 @@ impl PsValue {
             None
         }
     }
+
+    /// True when this value is [`PsValue::Null`].
+    #[must_use]
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    /// Get a `u32` if this value is an integer variant whose value fits in
+    /// `0..=u32::MAX`.
+    #[must_use]
+    pub fn as_u32(&self) -> Option<u32> {
+        match self {
+            Self::U8(v) => Some(u32::from(*v)),
+            Self::U16(v) => Some(u32::from(*v)),
+            Self::U32(v) => Some(*v),
+            Self::U64(v) => u32::try_from(*v).ok(),
+            Self::I8(v) => u32::try_from(*v).ok(),
+            Self::I16(v) => u32::try_from(*v).ok(),
+            Self::I32(v) => u32::try_from(*v).ok(),
+            Self::I64(v) => u32::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+
+    /// Get a `u64` if this value is a non-negative integer variant.
+    #[must_use]
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::U8(v) => Some(u64::from(*v)),
+            Self::U16(v) => Some(u64::from(*v)),
+            Self::U32(v) => Some(u64::from(*v)),
+            Self::U64(v) => Some(*v),
+            Self::I8(v) => u64::try_from(*v).ok(),
+            Self::I16(v) => u64::try_from(*v).ok(),
+            Self::I32(v) => u64::try_from(*v).ok(),
+            Self::I64(v) => u64::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+
+    /// Get an `f64` if this value is a float (`Double` / `F32`) or an integer
+    /// variant that converts to `f64` without loss of precision
+    /// (`I8`, `U8`, `I16`, `U16`, `I32`, `U32`).
+    #[must_use]
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Double(v) => Some(*v),
+            Self::F32(v) => Some(f64::from(*v)),
+            Self::I8(v) => Some(f64::from(*v)),
+            Self::U8(v) => Some(f64::from(*v)),
+            Self::I16(v) => Some(f64::from(*v)),
+            Self::U16(v) => Some(f64::from(*v)),
+            Self::I32(v) => Some(f64::from(*v)),
+            Self::U32(v) => Some(f64::from(*v)),
+            _ => None,
+        }
+    }
+
+    /// Access the elements if this value is a [`PsValue::List`].
+    #[must_use]
+    pub fn as_list(&self) -> Option<&[PsValue]> {
+        if let Self::List(items) = self {
+            Some(items.as_slice())
+        } else {
+            None
+        }
+    }
+
+    /// Access the key-value entries if this value is a [`PsValue::Dict`].
+    #[must_use]
+    pub fn as_dict(&self) -> Option<&[(PsValue, PsValue)]> {
+        if let Self::Dict(entries) = self {
+            Some(entries.as_slice())
+        } else {
+            None
+        }
+    }
+
+    /// Access the underlying [`PsObject`] if this value is [`PsValue::Object`].
+    #[must_use]
+    pub fn as_object(&self) -> Option<&PsObject> {
+        if let Self::Object(obj) = self {
+            Some(obj)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for PsValue {
+    /// Human-readable formatting of a PowerShell value.
+    ///
+    /// [`PsValue::SecureString`] is always rendered as `<SecureString>` so
+    /// secrets are never printed accidentally.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Null => f.write_str("null"),
+            Self::Bool(v) => write!(f, "{v}"),
+            Self::I8(v) => write!(f, "{v}"),
+            Self::U8(v) => write!(f, "{v}"),
+            Self::I16(v) => write!(f, "{v}"),
+            Self::U16(v) => write!(f, "{v}"),
+            Self::I32(v) => write!(f, "{v}"),
+            Self::U32(v) => write!(f, "{v}"),
+            Self::I64(v) => write!(f, "{v}"),
+            Self::U64(v) => write!(f, "{v}"),
+            Self::F32(v) => write!(f, "{v}"),
+            Self::Double(v) => write!(f, "{v}"),
+            Self::Char(c) => write!(f, "{c}"),
+            Self::String(s)
+            | Self::Decimal(s)
+            | Self::DateTime(s)
+            | Self::Duration(s)
+            | Self::Version(s)
+            | Self::Uri(s)
+            | Self::Xml(s)
+            | Self::ScriptBlock(s) => f.write_str(s),
+            Self::Bytes(b) => write!(f, "<{} bytes>", b.len()),
+            Self::Guid(g) => write!(f, "{g}"),
+            Self::SecureString(_) => f.write_str("<SecureString>"),
+            Self::List(items) => {
+                f.write_str("[")?;
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("]")
+            }
+            Self::Dict(entries) => {
+                f.write_str("{")?;
+                for (idx, (k, v)) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                f.write_str("}")
+            }
+            Self::Object(obj) => {
+                if let Some(ts) = &obj.to_string {
+                    return f.write_str(ts);
+                }
+                f.write_str("{")?;
+                for (idx, (k, v)) in obj.properties.iter().enumerate() {
+                    if idx > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                f.write_str("}")
+            }
+        }
+    }
+}
+
+impl From<&str> for PsValue {
+    fn from(v: &str) -> Self {
+        Self::String(v.to_owned())
+    }
+}
+
+impl From<String> for PsValue {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+
+impl From<bool> for PsValue {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+impl From<i8> for PsValue {
+    fn from(v: i8) -> Self {
+        Self::I8(v)
+    }
+}
+
+impl From<i16> for PsValue {
+    fn from(v: i16) -> Self {
+        Self::I16(v)
+    }
+}
+
+impl From<i32> for PsValue {
+    fn from(v: i32) -> Self {
+        Self::I32(v)
+    }
+}
+
+impl From<i64> for PsValue {
+    fn from(v: i64) -> Self {
+        Self::I64(v)
+    }
+}
+
+impl From<u8> for PsValue {
+    fn from(v: u8) -> Self {
+        Self::U8(v)
+    }
+}
+
+impl From<u16> for PsValue {
+    fn from(v: u16) -> Self {
+        Self::U16(v)
+    }
+}
+
+impl From<u32> for PsValue {
+    fn from(v: u32) -> Self {
+        Self::U32(v)
+    }
+}
+
+impl From<u64> for PsValue {
+    fn from(v: u64) -> Self {
+        Self::U64(v)
+    }
+}
+
+impl From<f32> for PsValue {
+    fn from(v: f32) -> Self {
+        Self::F32(v)
+    }
+}
+
+impl From<f64> for PsValue {
+    fn from(v: f64) -> Self {
+        Self::Double(v)
+    }
+}
+
+impl From<Vec<u8>> for PsValue {
+    fn from(v: Vec<u8>) -> Self {
+        Self::Bytes(v)
+    }
+}
+
+impl From<Uuid> for PsValue {
+    fn from(v: Uuid) -> Self {
+        Self::Guid(v)
+    }
+}
+
+impl From<PsObject> for PsValue {
+    fn from(v: PsObject) -> Self {
+        Self::Object(v)
+    }
+}
+
+impl From<Vec<PsValue>> for PsValue {
+    fn from(v: Vec<PsValue>) -> Self {
+        Self::List(v)
+    }
 }
 
 /// A PSObject with named properties.
@@ -500,6 +757,161 @@ mod tests {
             assert!(!printed.contains("hunter2"), "{printed}");
             assert_eq!(printed.matches("<redacted>").count(), 3, "{printed}");
             assert!(printed.contains("alice"), "{printed}");
+        }
+    }
+
+    #[test]
+    fn ergonomic_from_conversions() {
+        let id = Uuid::nil();
+        let obj = PsObject::new().with("k", PsValue::from(1i32));
+        assert_eq!(PsValue::from("hi"), PsValue::String("hi".into()));
+        assert_eq!(
+            PsValue::from(String::from("owned")),
+            PsValue::String("owned".into())
+        );
+        assert_eq!(PsValue::from(true), PsValue::Bool(true));
+        assert_eq!(PsValue::from(-1i8), PsValue::I8(-1));
+        assert_eq!(PsValue::from(-2i16), PsValue::I16(-2));
+        assert_eq!(PsValue::from(-3i32), PsValue::I32(-3));
+        assert_eq!(PsValue::from(-4i64), PsValue::I64(-4));
+        assert_eq!(PsValue::from(1u8), PsValue::U8(1));
+        assert_eq!(PsValue::from(2u16), PsValue::U16(2));
+        assert_eq!(PsValue::from(3u32), PsValue::U32(3));
+        assert_eq!(PsValue::from(4u64), PsValue::U64(4));
+        assert_eq!(PsValue::from(1.5f32), PsValue::F32(1.5));
+        assert_eq!(PsValue::from(2.5f64), PsValue::Double(2.5));
+        assert_eq!(PsValue::from(vec![1u8, 2]), PsValue::Bytes(vec![1, 2]));
+        assert_eq!(PsValue::from(id), PsValue::Guid(id));
+        assert_eq!(PsValue::from(obj.clone()), PsValue::Object(obj));
+        assert_eq!(
+            PsValue::from(vec![PsValue::from(1i32), PsValue::from("a")]),
+            PsValue::List(vec![PsValue::I32(1), PsValue::String("a".into())])
+        );
+    }
+
+    #[test]
+    fn extended_accessors_cover_edge_cases() {
+        assert!(PsValue::Null.is_null());
+        assert!(!PsValue::I32(0).is_null());
+
+        assert_eq!(PsValue::U8(7).as_u32(), Some(7));
+        assert_eq!(PsValue::U16(700).as_u32(), Some(700));
+        assert_eq!(PsValue::U32(u32::MAX).as_u32(), Some(u32::MAX));
+        assert_eq!(PsValue::U64(42).as_u32(), Some(42));
+        assert_eq!(PsValue::U64(u64::MAX).as_u32(), None);
+        assert_eq!(PsValue::I8(5).as_u32(), Some(5));
+        assert_eq!(PsValue::I8(-1).as_u32(), None);
+        assert_eq!(PsValue::I16(5).as_u32(), Some(5));
+        assert_eq!(PsValue::I16(-1).as_u32(), None);
+        assert_eq!(PsValue::I32(5).as_u32(), Some(5));
+        assert_eq!(PsValue::I32(-1).as_u32(), None);
+        assert_eq!(PsValue::I64(5).as_u32(), Some(5));
+        assert_eq!(PsValue::I64(-1).as_u32(), None);
+        assert_eq!(PsValue::I64(i64::MAX).as_u32(), None);
+        assert_eq!(PsValue::String("5".into()).as_u32(), None);
+
+        assert_eq!(PsValue::U8(7).as_u64(), Some(7));
+        assert_eq!(PsValue::U16(7).as_u64(), Some(7));
+        assert_eq!(PsValue::U32(7).as_u64(), Some(7));
+        assert_eq!(PsValue::U64(u64::MAX).as_u64(), Some(u64::MAX));
+        assert_eq!(PsValue::I8(7).as_u64(), Some(7));
+        assert_eq!(PsValue::I8(-1).as_u64(), None);
+        assert_eq!(PsValue::I16(7).as_u64(), Some(7));
+        assert_eq!(PsValue::I16(-1).as_u64(), None);
+        assert_eq!(PsValue::I32(7).as_u64(), Some(7));
+        assert_eq!(PsValue::I32(-1).as_u64(), None);
+        assert_eq!(PsValue::I64(i64::MAX).as_u64(), Some(i64::MAX as u64));
+        assert_eq!(PsValue::I64(-1).as_u64(), None);
+        assert_eq!(PsValue::Bool(true).as_u64(), None);
+
+        assert_eq!(PsValue::Double(2.5).as_f64(), Some(2.5));
+        assert_eq!(PsValue::F32(1.5).as_f64(), Some(1.5));
+        assert_eq!(PsValue::I8(-1).as_f64(), Some(-1.0));
+        assert_eq!(PsValue::U8(2).as_f64(), Some(2.0));
+        assert_eq!(PsValue::I16(-3).as_f64(), Some(-3.0));
+        assert_eq!(PsValue::U16(4).as_f64(), Some(4.0));
+        assert_eq!(PsValue::I32(-5).as_f64(), Some(-5.0));
+        assert_eq!(PsValue::U32(6).as_f64(), Some(6.0));
+        assert_eq!(PsValue::I64(7).as_f64(), None);
+        assert_eq!(PsValue::String("1.0".into()).as_f64(), None);
+
+        let list = PsValue::List(vec![PsValue::I32(1)]);
+        assert_eq!(list.as_list(), Some(&[PsValue::I32(1)][..]));
+        assert_eq!(PsValue::Null.as_list(), None);
+
+        let dict = PsValue::Dict(vec![(PsValue::from("k"), PsValue::from(1i32))]);
+        assert_eq!(dict.as_dict().map(<[_]>::len), Some(1));
+        assert_eq!(PsValue::Null.as_dict(), None);
+
+        let obj = PsObject::new().with("a", PsValue::from(1i32));
+        let wrapped = PsValue::Object(obj.clone());
+        assert_eq!(wrapped.as_object(), Some(&obj));
+        assert_eq!(PsValue::Null.as_object(), None);
+    }
+
+    #[test]
+    fn display_formats_all_variants_and_masks_secure_strings() {
+        let mut obj_with_ts = PsObject::new().with("a", PsValue::from(1i32));
+        obj_with_ts.to_string = Some("CustomString".into());
+        let obj_plain = PsObject::new()
+            .with("User", PsValue::from("alice"))
+            .with("Secret", PsValue::SecureString("hunter2".into()));
+
+        let cases = [
+            (PsValue::Null, "null"),
+            (PsValue::Bool(true), "true"),
+            (PsValue::I8(-1), "-1"),
+            (PsValue::U8(2), "2"),
+            (PsValue::I16(-3), "-3"),
+            (PsValue::U16(4), "4"),
+            (PsValue::I32(-5), "-5"),
+            (PsValue::U32(6), "6"),
+            (PsValue::I64(-7), "-7"),
+            (PsValue::U64(8), "8"),
+            (PsValue::F32(1.5), "1.5"),
+            (PsValue::Double(2.5), "2.5"),
+            (PsValue::Decimal("3.14".into()), "3.14"),
+            (PsValue::Char('x'), "x"),
+            (PsValue::String("hello".into()), "hello"),
+            (PsValue::Bytes(vec![1, 2, 3]), "<3 bytes>"),
+            (PsValue::DateTime("2026-01-01".into()), "2026-01-01"),
+            (PsValue::Duration("PT1S".into()), "PT1S"),
+            (
+                PsValue::Guid(Uuid::nil()),
+                "00000000-0000-0000-0000-000000000000",
+            ),
+            (PsValue::Version("2.3".into()), "2.3"),
+            (
+                PsValue::Uri("https://example.com".into()),
+                "https://example.com",
+            ),
+            (PsValue::Xml("<a/>".into()), "<a/>"),
+            (PsValue::ScriptBlock("Get-Date".into()), "Get-Date"),
+            (PsValue::SecureString("hunter2".into()), "<SecureString>"),
+            (
+                PsValue::List(vec![
+                    PsValue::from(1i32),
+                    PsValue::SecureString("hunter2".into()),
+                ]),
+                "[1, <SecureString>]",
+            ),
+            (
+                PsValue::Dict(vec![
+                    (PsValue::from("k1"), PsValue::from("v1")),
+                    (PsValue::from("pw"), PsValue::SecureString("hunter2".into())),
+                ]),
+                "{k1: v1, pw: <SecureString>}",
+            ),
+            (PsValue::Object(obj_with_ts), "CustomString"),
+            (
+                PsValue::Object(obj_plain),
+                "{User: alice, Secret: <SecureString>}",
+            ),
+        ];
+        for (value, expected) in cases {
+            let rendered = value.to_string();
+            assert_eq!(rendered, expected, "variant {value:?}");
+            assert!(!rendered.contains("hunter2"), "secret leaked in {rendered}");
         }
     }
 }

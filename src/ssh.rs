@@ -651,6 +651,36 @@ impl Drop for SshPsrpTransport {
     }
 }
 
+impl crate::runspace::RunspacePool<SshPsrpTransport> {
+    /// Connect over SSH and open a default `[1, 1]` runspace pool in a single
+    /// call.
+    ///
+    /// To customise runspace bounds, [`PsHost`](crate::PsHost), or
+    /// [`ReceiveLimits`](crate::ReceiveLimits) before the handshake, use
+    /// [`RunspacePoolBuilder::open_ssh`](crate::RunspacePoolBuilder::open_ssh).
+    pub async fn open_ssh(config: SshConfig) -> Result<Self> {
+        crate::runspace::RunspacePoolBuilder::new()
+            .open_ssh(config)
+            .await
+    }
+}
+
+impl crate::runspace::RunspacePoolBuilder {
+    /// Connect over SSH and open a [`RunspacePool`](crate::RunspacePool) with
+    /// this builder's settings (including [`ReceiveLimits`](crate::ReceiveLimits)
+    /// active during the opening handshake).
+    pub async fn open_ssh(
+        self,
+        config: SshConfig,
+    ) -> Result<crate::runspace::RunspacePool<SshPsrpTransport>> {
+        let (min, max) = self.bounds();
+        // Validate runspace bounds before opening any TCP/SSH connection.
+        let _ = crate::runspace::RunspacePoolStateMachine::new(Uuid::nil(), min, max)?;
+        let transport = SshPsrpTransport::connect(config).await?;
+        self.open(transport).await
+    }
+}
+
 /// Strip outer brackets (`[host]` -> `host`) before passing `(host, port)` to
 /// `ToSocketAddrs`, so bracketed and bare IPv6/IPv4 addresses resolve cleanly.
 fn connect_host(host: &str) -> &str {

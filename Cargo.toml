@@ -80,6 +80,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
+[[example]]
+name = "ssh_basic"
+required-features = ["ssh"]
+
 [features]
 default = []
 ssh = ["dep:russh", "dep:hmac", "dep:sha1_hmac", "dep:secrecy"]

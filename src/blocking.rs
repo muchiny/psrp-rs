@@ -24,7 +24,7 @@ use winrm_rs::WinrmClient;
 use crate::clixml::PsValue;
 use crate::error::{PsrpError, Result};
 use crate::pipeline::{Pipeline, PipelineResult};
-use crate::runspace::RunspacePool;
+use crate::runspace::{ReceiveLimits, RunspacePool, RunspacePoolBuilder};
 use crate::transport::{PsrpTransport, WinrmPsrpTransport};
 
 fn runtime() -> Result<&'static Runtime> {
@@ -79,10 +79,7 @@ async fn run_pipeline_on_pool<T: PsrpTransport>(
 /// Panics if called from inside an active Tokio runtime (see module docs).
 pub fn run_script(client: &WinrmClient, host: &str, script: &str) -> Result<Vec<PsValue>> {
     run_on_runtime(async move {
-        let (rpid, creation) =
-            RunspacePool::<WinrmPsrpTransport<'_>>::build_creation_fragments(1, 1)?;
-        let transport = WinrmPsrpTransport::open(client, host, &creation).await?;
-        let pool = RunspacePool::open_from_transport(transport, rpid, 1, 1).await?;
+        let pool = RunspacePool::open_winrm(client, host).await?;
         run_script_on_pool(pool, script).await
     })
 }
@@ -100,10 +97,7 @@ pub fn run_pipeline(
     pipeline: Pipeline,
 ) -> Result<PipelineResult> {
     run_on_runtime(async move {
-        let (rpid, creation) =
-            RunspacePool::<WinrmPsrpTransport<'_>>::build_creation_fragments(1, 1)?;
-        let transport = WinrmPsrpTransport::open(client, host, &creation).await?;
-        let pool = RunspacePool::open_from_transport(transport, rpid, 1, 1).await?;
+        let pool = RunspacePool::open_winrm(client, host).await?;
         run_pipeline_on_pool(pool, pipeline).await
     })
 }
@@ -117,10 +111,112 @@ pub fn run_pipeline(
 #[cfg(feature = "ssh")]
 pub fn run_script_ssh(config: crate::ssh::SshConfig, script: &str) -> Result<Vec<PsValue>> {
     run_on_runtime(async move {
-        let transport = crate::ssh::SshPsrpTransport::connect(config).await?;
-        let pool = RunspacePool::open_with_transport(transport).await?;
+        let pool = RunspacePool::open_ssh(config).await?;
         run_script_on_pool(pool, script).await
     })
+}
+
+/// Reusable synchronous wrapper around a persistent [`RunspacePool`].
+///
+/// Unlike the one-shot functions [`run_script`] and [`run_pipeline`], a
+/// `BlockingRunspacePool` keeps the remote PowerShell host alive across
+/// multiple scripts and pipelines, avoiding repeated handshakes and preserving
+/// session state (variables, imported modules) between calls.
+///
+/// Call [`close`](Self::close) when finished to tear down the remote shell
+/// cleanly.
+///
+/// # Panics
+///
+/// Every method that performs I/O calls `block_on` on the shared blocking
+/// runtime and panics if invoked from inside an active Tokio runtime (see
+/// module docs).
+pub struct BlockingRunspacePool<T: PsrpTransport> {
+    pool: RunspacePool<T>,
+}
+
+impl<T: PsrpTransport> std::fmt::Debug for BlockingRunspacePool<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockingRunspacePool")
+            .field("pool", &self.pool)
+            .finish()
+    }
+}
+
+impl<'c> BlockingRunspacePool<WinrmPsrpTransport<'c>> {
+    /// Open a persistent WinRM runspace pool with default `[1, 1]` bounds.
+    pub fn open_winrm(client: &'c WinrmClient, host: &str) -> Result<Self> {
+        Self::open_winrm_with_builder(RunspacePoolBuilder::new(), client, host)
+    }
+
+    /// Open a persistent WinRM runspace pool using a custom
+    /// [`RunspacePoolBuilder`].
+    pub fn open_winrm_with_builder(
+        builder: RunspacePoolBuilder,
+        client: &'c WinrmClient,
+        host: &str,
+    ) -> Result<Self> {
+        let pool = run_on_runtime(builder.open_winrm(client, host))?;
+        Ok(Self { pool })
+    }
+}
+
+#[cfg(feature = "ssh")]
+impl BlockingRunspacePool<crate::ssh::SshPsrpTransport> {
+    /// Open a persistent SSH runspace pool with default `[1, 1]` bounds.
+    pub fn open_ssh(config: crate::ssh::SshConfig) -> Result<Self> {
+        Self::open_ssh_with_builder(RunspacePoolBuilder::new(), config)
+    }
+
+    /// Open a persistent SSH runspace pool using a custom
+    /// [`RunspacePoolBuilder`].
+    pub fn open_ssh_with_builder(
+        builder: RunspacePoolBuilder,
+        config: crate::ssh::SshConfig,
+    ) -> Result<Self> {
+        let pool = run_on_runtime(builder.open_ssh(config))?;
+        Ok(Self { pool })
+    }
+}
+
+impl<T: PsrpTransport> BlockingRunspacePool<T> {
+    /// Open a persistent blocking pool over an already-connected transport.
+    pub fn open_with_transport(transport: T) -> Result<Self> {
+        Self::open_with_builder(RunspacePoolBuilder::new(), transport)
+    }
+
+    /// Open a persistent blocking pool over an already-connected transport
+    /// using a custom [`RunspacePoolBuilder`].
+    pub fn open_with_builder(builder: RunspacePoolBuilder, transport: T) -> Result<Self> {
+        let pool = run_on_runtime(builder.open(transport))?;
+        Ok(Self { pool })
+    }
+
+    /// Execute a PowerShell script and return its `Output` stream.
+    pub fn run_script(&mut self, script: &str) -> Result<Vec<PsValue>> {
+        run_on_runtime(self.pool.run_script(script))
+    }
+
+    /// Execute a pre-built [`Pipeline`] and return every stream.
+    pub fn run_pipeline(&mut self, pipeline: Pipeline) -> Result<PipelineResult> {
+        run_on_runtime(pipeline.run_all_streams(&mut self.pool))
+    }
+
+    /// Current [`ReceiveLimits`] on the underlying pool.
+    #[must_use]
+    pub fn receive_limits(&self) -> ReceiveLimits {
+        self.pool.receive_limits()
+    }
+
+    /// Update [`ReceiveLimits`] on the underlying pool.
+    pub fn set_receive_limits(&mut self, limits: ReceiveLimits) {
+        self.pool.set_receive_limits(limits);
+    }
+
+    /// Close the remote runspace pool and tear down the transport.
+    pub fn close(self) -> Result<()> {
+        run_on_runtime(self.pool.close())
+    }
 }
 
 #[cfg(test)]
@@ -383,5 +479,46 @@ mod tests {
         .join()
         .unwrap();
         assert!(panicked);
+    }
+
+    #[test]
+    fn blocking_runspace_pool_reuses_session_and_closes() {
+        let t =
+            AutoReplyTransport::answering(vec!["<I32>10</I32>".into()], PipelineState::Completed);
+        let mut pool = BlockingRunspacePool::open_with_builder(
+            RunspacePoolBuilder::new()
+                .receive_limits(ReceiveLimits::default().with_max_message_size(1024 * 1024)),
+            t.clone(),
+        )
+        .unwrap();
+        assert!(format!("{pool:?}").contains("BlockingRunspacePool"));
+        assert_eq!(pool.receive_limits().max_message_size(), 1024 * 1024);
+
+        let first = pool.run_script("10").unwrap();
+        assert_eq!(first, vec![PsValue::I32(10)]);
+        assert!(!*t.closed.lock().unwrap(), "pool stays open between calls");
+
+        pool.set_receive_limits(ReceiveLimits::default().with_max_message_size(2 * 1024 * 1024));
+        assert_eq!(pool.receive_limits().max_message_size(), 2 * 1024 * 1024);
+
+        let second = pool.run_pipeline(Pipeline::new("10")).unwrap();
+        assert_eq!(second.state, PipelineState::Completed);
+        assert_eq!(second.output, vec![PsValue::I32(10)]);
+        assert!(!*t.closed.lock().unwrap());
+
+        pool.close().unwrap();
+        assert!(*t.closed.lock().unwrap());
+    }
+
+    #[test]
+    fn blocking_runspace_pool_open_with_transport_works() {
+        let t = AutoReplyTransport::answering(vec!["<S>ok</S>".into()], PipelineState::Completed);
+        let mut pool = BlockingRunspacePool::open_with_transport(t.clone()).unwrap();
+        assert_eq!(
+            pool.run_script("'ok'").unwrap(),
+            vec![PsValue::String("ok".into())]
+        );
+        pool.close().unwrap();
+        assert!(*t.closed.lock().unwrap());
     }
 }

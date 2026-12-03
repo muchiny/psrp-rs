@@ -118,6 +118,215 @@ const MAX_POOL_KEY_EXCHANGES: u32 = 8;
 /// server asking for more gets an error for the ones over this.
 const MAX_DEFERRED_HOST_RESPONSES: usize = 64;
 
+/// Builder for opening a [`RunspacePool`] with custom runspace bounds,
+/// [`PsHost`], [`HostInfo`], and [`ReceiveLimits`] applied **before** the
+/// opening handshake.
+///
+/// Applying [`receive_limits`](Self::receive_limits) here guarantees that even
+/// the server's handshake messages (`SessionCapability`, `RunspacePoolState`,
+/// `ApplicationPrivateData`) are bounded by the caller's limits — unlike
+/// [`RunspacePool::set_receive_limits`], which only takes effect after opening.
+///
+/// # Example
+///
+/// ```no_run
+/// use psrp_rs::{
+///     BufferedHost, ReceiveLimits, RunspacePoolBuilder, WinrmClient, WinrmConfig,
+///     WinrmCredentials,
+/// };
+///
+/// # async fn example() -> psrp_rs::Result<()> {
+/// let client = WinrmClient::new(
+///     WinrmConfig::https(),
+///     WinrmCredentials::new("administrator", "Passw0rd!", ""),
+/// )?;
+/// let host = BufferedHost::new();
+/// let mut pool = RunspacePoolBuilder::new()
+///     .min_runspaces(1)
+///     .max_runspaces(4)
+///     .host(Box::new(host.clone()))
+///     .receive_limits(ReceiveLimits::default().with_max_message_size(16 << 20))
+///     .open_winrm(&client, "win-host.lab")
+///     .await?;
+/// let _ = pool.run_script("Write-Host 'hello'; 1 + 1").await?;
+/// pool.close().await?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct RunspacePoolBuilder {
+    min_runspaces: i32,
+    max_runspaces: i32,
+    host: Option<Arc<dyn PsHost>>,
+    host_info: Option<HostInfo>,
+    limits: ReceiveLimits,
+}
+
+impl Default for RunspacePoolBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for RunspacePoolBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunspacePoolBuilder")
+            .field("min_runspaces", &self.min_runspaces)
+            .field("max_runspaces", &self.max_runspaces)
+            .field("has_host", &self.host.is_some())
+            .field("host_info", &self.host_info)
+            .field("limits", &self.limits)
+            .finish()
+    }
+}
+
+impl RunspacePoolBuilder {
+    /// Start a builder with defaults (`min_runspaces = 1`, `max_runspaces = 1`,
+    /// [`NoInteractionHost`], [`ReceiveLimits::default`]).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            min_runspaces: 1,
+            max_runspaces: 1,
+            host: None,
+            host_info: None,
+            limits: ReceiveLimits::default(),
+        }
+    }
+
+    /// Set the minimum number of runspaces in the pool (default `1`).
+    #[must_use]
+    pub fn min_runspaces(mut self, min: i32) -> Self {
+        self.min_runspaces = min;
+        self
+    }
+
+    /// Set the maximum number of runspaces in the pool (default `1`).
+    #[must_use]
+    pub fn max_runspaces(mut self, max: i32) -> Self {
+        self.max_runspaces = max;
+        self
+    }
+
+    /// Configure a [`PsHost`] to handle server callbacks (`Write-Host`,
+    /// `Read-Host`, prompts, credentials).
+    ///
+    /// Unless overridden via [`host_info`](Self::host_info), the pool
+    /// advertises [`PsHost::host_info`] in `InitRunspacePool` and every
+    /// `CreatePipeline` message.
+    #[must_use]
+    pub fn host(mut self, host: Box<dyn PsHost>) -> Self {
+        self.host = Some(Arc::from(host));
+        self
+    }
+
+    /// Configure a shared `Arc<dyn PsHost>`.
+    #[must_use]
+    pub fn host_arc(mut self, host: Arc<dyn PsHost>) -> Self {
+        self.host = Some(host);
+        self
+    }
+
+    /// Explicitly override the [`HostInfo`] advertised to the server
+    /// (MS-PSRP §2.2.3.14).
+    #[must_use]
+    pub fn host_info(mut self, host_info: HostInfo) -> Self {
+        self.host_info = Some(host_info);
+        self
+    }
+
+    /// Set [`ReceiveLimits`] before the opening handshake starts.
+    #[must_use]
+    pub fn receive_limits(mut self, limits: ReceiveLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub(crate) fn bounds(&self) -> (i32, i32) {
+        (self.min_runspaces, self.max_runspaces)
+    }
+
+    pub(crate) fn effective_host_info(&self) -> HostInfo {
+        if let Some(info) = &self.host_info {
+            return info.clone();
+        }
+        match &self.host {
+            Some(host) => host.host_info(),
+            None => HostInfo::null(),
+        }
+    }
+
+    fn resolve(self) -> (i32, i32, Arc<dyn PsHost>, HostInfo, ReceiveLimits) {
+        let host_info = self.effective_host_info();
+        let host: Arc<dyn PsHost> = self.host.unwrap_or_else(|| Arc::new(NoInteractionHost));
+        (
+            self.min_runspaces,
+            self.max_runspaces,
+            host,
+            host_info,
+            self.limits,
+        )
+    }
+
+    /// Open a [`RunspacePool`] over an already-connected transport (such as
+    /// `SshPsrpTransport` or a mock transport), sending `SessionCapability`
+    /// and `InitRunspacePool` and draining until `Opened` with the configured
+    /// [`ReceiveLimits`] active from the first byte read.
+    pub async fn open<T: PsrpTransport>(self, transport: T) -> Result<RunspacePool<T>> {
+        let (min, max, host, host_info, limits) = self.resolve();
+        let machine = RunspacePoolStateMachine::new(Uuid::new_v4(), min, max)?
+            .with_host_info(host_info.clone());
+        let mut pool = RunspacePool {
+            transport,
+            reassembler: Reassembler::with_max_message_size(limits.max_message_size()),
+            machine,
+            next_object_id: 1,
+            closed: false,
+            host,
+            host_info,
+            session_key: None,
+            pending_client_key: None,
+            deferred_host_responses: Vec::new(),
+            pending_messages: Vec::new(),
+            limits,
+            pool_key_exchanges: 0,
+            transport_failing: false,
+        };
+        let actions = pool.machine.open();
+        pool.finish_open(actions).await
+    }
+
+    /// Wrap a transport whose creation fragments were already embedded in
+    /// shell creation (WinRM) and drain until `Opened` with the configured
+    /// [`ReceiveLimits`] active from the first byte read.
+    pub async fn open_from_transport<T: PsrpTransport>(
+        self,
+        transport: T,
+        rpid: Uuid,
+    ) -> Result<RunspacePool<T>> {
+        let (min, max, host, host_info, limits) = self.resolve();
+        let mut machine =
+            RunspacePoolStateMachine::new(rpid, min, max)?.with_host_info(host_info.clone());
+        let _ = machine.open(); // actions already sent in creationXml
+        let pool = RunspacePool {
+            transport,
+            reassembler: Reassembler::with_max_message_size(limits.max_message_size()),
+            machine,
+            next_object_id: 3, // 1 = SessionCapability, 2 = InitRunspacePool
+            closed: false,
+            host,
+            host_info,
+            session_key: None,
+            pending_client_key: None,
+            deferred_host_responses: Vec::new(),
+            pending_messages: Vec::new(),
+            limits,
+            pool_key_exchanges: 0,
+            transport_failing: false,
+        };
+        pool.finish_open(Vec::new()).await
+    }
+}
+
 /// A runspace pool.
 ///
 /// Generic over the transport so tests can drive the state machine with an
@@ -209,28 +418,12 @@ impl<T: PsrpTransport> RunspacePool<T> {
         max_runspaces: i32,
         host: Arc<dyn PsHost>,
     ) -> Result<Self> {
-        let host_info = host.host_info();
-        let machine = RunspacePoolStateMachine::new(Uuid::new_v4(), min_runspaces, max_runspaces)?
-            .with_host_info(host_info.clone());
-        let mut pool = Self {
-            transport,
-            reassembler: Reassembler::new(),
-            machine,
-            next_object_id: 1,
-            closed: false,
-            host,
-            host_info,
-            session_key: None,
-            pending_client_key: None,
-            deferred_host_responses: Vec::new(),
-            pending_messages: Vec::new(),
-            limits: ReceiveLimits::default(),
-            pool_key_exchanges: 0,
-            transport_failing: false,
-        };
-
-        let actions = pool.machine.open();
-        pool.finish_open(actions).await
+        RunspacePoolBuilder::new()
+            .min_runspaces(min_runspaces)
+            .max_runspaces(max_runspaces)
+            .host_arc(host)
+            .open(transport)
+            .await
     }
 
     /// Send the opening `actions` and read until the pool is `Opened`.
@@ -335,30 +528,12 @@ impl<T: PsrpTransport> RunspacePool<T> {
         max_runspaces: i32,
         host: Arc<dyn PsHost>,
     ) -> Result<Self> {
-        // Build a machine in NegotiationSent state — the open()
-        // actions were already embedded in the WS-Man creationXml.
-        let host_info = host.host_info();
-        let mut machine = RunspacePoolStateMachine::new(rpid, min_runspaces, max_runspaces)?
-            .with_host_info(host_info.clone());
-        // Manually advance past BeforeOpen → NegotiationSent.
-        let _ = machine.open(); // produces actions we won't send (already sent)
-        let pool = Self {
-            transport,
-            reassembler: Reassembler::new(),
-            machine,
-            next_object_id: 3, // 1 = SessionCapability, 2 = InitRunspacePool
-            closed: false,
-            host,
-            host_info,
-            session_key: None,
-            pending_client_key: None,
-            deferred_host_responses: Vec::new(),
-            pending_messages: Vec::new(),
-            limits: ReceiveLimits::default(),
-            pool_key_exchanges: 0,
-            transport_failing: false,
-        };
-        pool.finish_open(Vec::new()).await
+        RunspacePoolBuilder::new()
+            .min_runspaces(min_runspaces)
+            .max_runspaces(max_runspaces)
+            .host_arc(host)
+            .open_from_transport(transport, rpid)
+            .await
     }
 
     /// Host capabilities advertised by this pool (MS-PSRP §2.2.3.14).
@@ -3079,5 +3254,62 @@ mod tests {
         assert!(!pipe_body.contains("_hostDefaultData"), "{pipe_body}");
 
         let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn builder_applies_bounds_host_and_receive_limits_before_handshake() {
+        let limits = ReceiveLimits::default()
+            .with_max_message_size(4096)
+            .with_max_pipeline_size(128 * 1024);
+        let builder = RunspacePoolBuilder::default()
+            .min_runspaces(2)
+            .max_runspaces(4)
+            .host(Box::new(crate::host::BufferedHost::new()))
+            .receive_limits(limits);
+        assert!(format!("{builder:?}").contains("RunspacePoolBuilder"));
+
+        let t = MockTransport::new();
+        t.push_incoming(wire(1, &state_message_bytes(RunspacePoolState::Opened)));
+        let pool = builder.open(t.clone()).await.unwrap();
+        assert_eq!(pool.min_runspaces(), 2);
+        assert_eq!(pool.max_runspaces(), 4);
+        assert_eq!(pool.receive_limits(), limits);
+        assert!(!pool.host_info().is_null());
+        pool.close().await.unwrap();
+
+        // Explicit host_info override works as well.
+        let custom_info = HostInfo::null();
+        let t2 = MockTransport::new();
+        t2.push_incoming(wire(1, &state_message_bytes(RunspacePoolState::Opened)));
+        let pool2 = RunspacePoolBuilder::new()
+            .host(Box::new(crate::host::BufferedHost::new()))
+            .host_info(custom_info.clone())
+            .open(t2.clone())
+            .await
+            .unwrap();
+        assert_eq!(pool2.host_info(), &custom_info);
+        pool2.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn builder_enforces_receive_limits_during_handshake() {
+        let t = MockTransport::new();
+        let huge_cap = PsrpMessage {
+            destination: Destination::Client,
+            message_type: MessageType::SessionCapability,
+            rpid: Uuid::nil(),
+            pid: Uuid::nil(),
+            data: format!("<S>{}</S>", "x".repeat(1024)),
+        }
+        .encode();
+        t.push_incoming(wire(1, &huge_cap));
+
+        let err = RunspacePoolBuilder::new()
+            .receive_limits(ReceiveLimits::default().with_max_message_size(256))
+            .open(t.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PsrpError::Fragment(_)), "{err:?}");
+        assert!(*t.closed.lock().unwrap());
     }
 }

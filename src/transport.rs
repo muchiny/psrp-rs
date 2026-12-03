@@ -934,6 +934,41 @@ impl Drop for WinrmPsrpTransport<'_> {
     }
 }
 
+impl<'c> crate::runspace::RunspacePool<WinrmPsrpTransport<'c>> {
+    /// Open a default `[1, 1]` runspace pool over WinRM in a single call.
+    ///
+    /// `host` is a bare host name or IP address (no scheme, port, or
+    /// `user@`), as in [`WinrmPsrpTransport::open`]. To customise runspace
+    /// bounds, [`PsHost`](crate::PsHost), or
+    /// [`ReceiveLimits`](crate::ReceiveLimits) before the handshake, use
+    /// [`RunspacePoolBuilder::open_winrm`](crate::RunspacePoolBuilder::open_winrm).
+    pub async fn open_winrm(client: &'c WinrmClient, host: &str) -> Result<Self> {
+        crate::runspace::RunspacePoolBuilder::new()
+            .open_winrm(client, host)
+            .await
+    }
+}
+
+impl crate::runspace::RunspacePoolBuilder {
+    /// Build the WinRM creation fragments, open a [`WinrmPsrpTransport`], and
+    /// complete the opening handshake with this builder's settings (including
+    /// [`ReceiveLimits`](crate::ReceiveLimits) active from the first byte read).
+    pub async fn open_winrm<'c>(
+        self,
+        client: &'c WinrmClient,
+        host: &str,
+    ) -> Result<crate::runspace::RunspacePool<WinrmPsrpTransport<'c>>> {
+        let (min, max) = self.bounds();
+        let host_info = self.effective_host_info();
+        let (rpid, creation) =
+            crate::runspace::RunspacePool::<WinrmPsrpTransport<'_>>::build_creation_fragments_with_host_info(
+                min, max, &host_info,
+            )?;
+        let transport = WinrmPsrpTransport::open(client, host, &creation).await?;
+        self.open_from_transport(transport, rpid).await
+    }
+}
+
 #[cfg(any(test, feature = "__internal"))]
 #[doc(hidden)]
 pub mod mock {

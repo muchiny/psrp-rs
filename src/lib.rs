@@ -113,6 +113,7 @@ pub mod ssh;
 pub use ssh::{SshAuth, SshConfig, SshPsrpTransport};
 pub mod transport;
 
+pub use blocking::BlockingRunspacePool;
 pub use clixml::{
     MAX_NESTING_DEPTH, PsObject, PsValue, RefIdAllocator, parse_clixml, ps_host_info, to_clixml,
 };
@@ -131,8 +132,8 @@ pub use records::{
     ProgressRecord, TraceRecord, WarningRecord,
 };
 pub use runspace::{
-    DisconnectedPool, PROTOCOL_VERSION, ReceiveLimits, RunspacePool, RunspacePoolState,
-    RunspacePoolStateMachine,
+    DisconnectedPool, PROTOCOL_VERSION, ReceiveLimits, RunspacePool, RunspacePoolBuilder,
+    RunspacePoolState, RunspacePoolStateMachine,
 };
 pub use shared::SharedRunspacePool;
 pub use transport::{PsrpTransport, WinrmPsrpTransport};

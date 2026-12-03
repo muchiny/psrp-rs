@@ -212,11 +212,26 @@ impl Command {
         self
     }
 
+    /// Ergonomic shorthand for [`with_parameter`](Self::with_parameter) that
+    /// accepts any value convertible into [`PsValue`] (for example `&str`,
+    /// `i32`, `bool`, `Vec<u8>`, `Uuid`).
+    #[must_use]
+    pub fn with_param(self, name: impl Into<String>, value: impl Into<PsValue>) -> Self {
+        self.with_parameter(name, value.into())
+    }
+
     /// Add a positional argument (builder style).
     #[must_use]
     pub fn with_argument(mut self, value: PsValue) -> Self {
         self.arguments.push(Argument::Positional(value));
         self
+    }
+
+    /// Ergonomic shorthand for [`with_argument`](Self::with_argument) that
+    /// accepts any value convertible into [`PsValue`].
+    #[must_use]
+    pub fn with_arg(self, value: impl Into<PsValue>) -> Self {
+        self.with_argument(value.into())
     }
 
     /// Add a switch parameter (builder style). Emits `-SwitchName` with no
@@ -1575,6 +1590,25 @@ mod tests {
         }
         let s = Command::script("1+1");
         assert!(s.is_script);
+
+        // Ergonomic Into<PsValue> helpers.
+        let ergonomic = Command::new("Get-Process")
+            .with_param("Name", "svchost")
+            .with_param("Id", 42i32)
+            .with_arg(true);
+        assert_eq!(ergonomic.arguments.len(), 3);
+        assert!(matches!(
+            &ergonomic.arguments[0],
+            Argument::Named { name, value } if name == "Name" && value == &PsValue::String("svchost".into())
+        ));
+        assert!(matches!(
+            &ergonomic.arguments[1],
+            Argument::Named { name, value } if name == "Id" && value == &PsValue::I32(42)
+        ));
+        assert!(matches!(
+            &ergonomic.arguments[2],
+            Argument::Positional(PsValue::Bool(true))
+        ));
     }
 
     #[test]
