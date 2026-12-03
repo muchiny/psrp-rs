@@ -71,6 +71,8 @@ use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
 use russh::ChannelMsg;
 use russh::keys::PublicKeyOrCertificate;
+use russh::keys::agent::AgentIdentity;
+use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::key::PrivateKeyWithHashAlg;
 use russh::keys::ssh_key::{
     self, HashAlg,
@@ -165,10 +167,11 @@ impl Default for HostKeyPolicy {
 ///     .with_host_key_policy(HostKeyPolicy::AcceptAny);
 /// ```
 ///
-/// Note that [`SshConfig::default`] sets `auth` to [`SshAuth::Agent`],
-/// which is not yet implemented and is refused by
-/// [`SshPsrpTransport::connect`]; pass [`SshAuth::Password`] or
-/// [`SshAuth::PrivateKey`] to [`SshConfig::new`].
+/// [`SshConfig::default`] sets `auth` to [`SshAuth::Agent`], which queries the
+/// running SSH agent (`SSH_AUTH_SOCK` on Unix; the OpenSSH named pipe
+/// `\\.\pipe\openssh-ssh-agent` with fallback to Pageant on Windows). Pass
+/// [`SshAuth::Password`] or [`SshAuth::PrivateKey`] to [`SshConfig::new`] for
+/// explicit credentials.
 ///
 /// The fields stay public, so an existing value can still be read and
 /// mutated directly. The point of the attribute is that adding a field
@@ -301,9 +304,15 @@ pub enum SshAuth {
         /// Passphrase of an encrypted key file; `None` for a plain one.
         passphrase: Option<SecretString>,
     },
-    /// Use the running SSH agent (**not yet implemented**:
-    /// [`SshPsrpTransport::connect`] returns an error; use
-    /// [`SshAuth::Password`] or [`SshAuth::PrivateKey`] instead).
+    /// Authenticate using the running SSH agent.
+    ///
+    /// * On Unix, connects to the Unix-domain socket named by `SSH_AUTH_SOCK`.
+    /// * On Windows, tries the OpenSSH named pipe `\\.\pipe\openssh-ssh-agent`
+    ///   first and falls back to Pageant.
+    ///
+    /// Identities are tried in the order the agent reports them, negotiating
+    /// the server's preferred RSA signature hash (RFC 8332) for RSA keys and
+    /// respecting [`SshConfig::connect_timeout`].
     Agent,
 }
 
@@ -525,9 +534,9 @@ impl SshPsrpTransport {
                 .map_err(|e| PsrpError::protocol(format!("SSH pubkey auth: {e}")))?
             }
             SshAuth::Agent => {
-                return Err(PsrpError::protocol(
-                    "SSH agent auth not yet implemented — use Password or PrivateKey",
-                ));
+                let mut agent = connect_agent(deadline).await?;
+                authenticate_with_agent_client(&mut handle, &config.username, &mut agent, deadline)
+                    .await?
             }
         };
 
@@ -687,6 +696,169 @@ fn connect_host(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host)
+}
+
+type BoxedAgentStream = Box<dyn AgentStream + Send + Unpin>;
+
+#[cfg(unix)]
+async fn connect_agent_unix_path(
+    path: Option<&OsStr>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<AgentClient<BoxedAgentStream>> {
+    let path = path
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| PsrpError::protocol("SSH agent unavailable: SSH_AUTH_SOCK is not set"))?;
+    with_deadline(deadline, AgentClient::connect_uds(path), || {
+        PsrpError::protocol("SSH agent connect timed out")
+    })
+    .await?
+    .map(AgentClient::dynamic)
+    .map_err(|e| PsrpError::protocol(format!("SSH agent connect: {e}")))
+}
+
+#[cfg(unix)]
+async fn connect_agent(
+    deadline: Option<tokio::time::Instant>,
+) -> Result<AgentClient<BoxedAgentStream>> {
+    let sock = std::env::var_os("SSH_AUTH_SOCK");
+    connect_agent_unix_path(sock.as_deref(), deadline).await
+}
+
+#[cfg(windows)]
+async fn connect_agent(
+    deadline: Option<tokio::time::Instant>,
+) -> Result<AgentClient<BoxedAgentStream>> {
+    const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+    match with_deadline(
+        deadline,
+        AgentClient::connect_named_pipe(OPENSSH_AGENT_PIPE),
+        || PsrpError::protocol("SSH agent connect timed out"),
+    )
+    .await?
+    {
+        Ok(client) => Ok(client.dynamic()),
+        Err(pipe_err) => {
+            debug!(
+                error = %pipe_err,
+                "OpenSSH named-pipe agent unavailable; falling back to Pageant"
+            );
+            with_deadline(deadline, AgentClient::connect_pageant(), || {
+                PsrpError::protocol("SSH agent connect timed out")
+            })
+            .await?
+            .map(AgentClient::dynamic)
+            .map_err(|pageant_err| {
+                PsrpError::protocol(format!(
+                    "SSH agent connect failed (named pipe: {pipe_err}; Pageant: {pageant_err})"
+                ))
+            })
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn connect_agent(
+    _deadline: Option<tokio::time::Instant>,
+) -> Result<AgentClient<BoxedAgentStream>> {
+    Err(PsrpError::protocol(
+        "SSH agent authentication is not supported on this platform",
+    ))
+}
+
+/// Authenticate `handle` as `username` using identities held by `agent`,
+/// bounded by `deadline`.
+///
+/// RSA keys negotiate `best_supported_rsa_hash()` once and reuse the chosen
+/// hash algorithm across all RSA identities offered by the agent.
+async fn authenticate_with_agent_client<S>(
+    handle: &mut russh::client::Handle<ClientHandler>,
+    username: &str,
+    agent: &mut AgentClient<S>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<russh::client::AuthResult>
+where
+    S: AgentStream + Send + Unpin,
+{
+    let identities = with_deadline(deadline, agent.request_identities(), || {
+        PsrpError::protocol("SSH agent identity request timed out")
+    })
+    .await?
+    .map_err(|e| PsrpError::protocol(format!("SSH agent request_identities: {e}")))?;
+
+    if identities.is_empty() {
+        return Err(PsrpError::protocol("SSH agent holds no identities"));
+    }
+
+    let mut negotiated_rsa_hash: Option<Option<HashAlg>> = None;
+    let mut last_result = None;
+    let mut last_signer_error: Option<String> = None;
+
+    for identity in identities {
+        let is_rsa = identity.public_key().algorithm().is_rsa();
+        let hash_alg = if is_rsa {
+            if let Some(cached) = negotiated_rsa_hash {
+                cached
+            } else {
+                let alg = with_deadline(deadline, handle.best_supported_rsa_hash(), || {
+                    PsrpError::protocol("SSH RSA hash negotiation timed out")
+                })
+                .await?
+                .map_err(|e| PsrpError::protocol(format!("SSH RSA hash negotiation: {e}")))?
+                .flatten();
+                negotiated_rsa_hash = Some(alg);
+                alg
+            }
+        } else {
+            None
+        };
+
+        let attempt = match identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                with_deadline(
+                    deadline,
+                    handle.authenticate_publickey_with(username, key, hash_alg, agent),
+                    || PsrpError::protocol("SSH agent auth timed out"),
+                )
+                .await?
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                with_deadline(
+                    deadline,
+                    handle.authenticate_certificate_with(username, certificate, hash_alg, agent),
+                    || PsrpError::protocol("SSH agent certificate auth timed out"),
+                )
+                .await?
+            }
+        };
+
+        match attempt {
+            Ok(result) if result.success() => return Ok(result),
+            Ok(result) => {
+                last_result = Some(result);
+            }
+            Err(russh::AgentAuthError::Send(e)) => {
+                return Err(PsrpError::protocol(format!("SSH agent auth: {e}")));
+            }
+            Err(russh::AgentAuthError::Key(e)) => {
+                debug!(
+                    error = %e,
+                    "SSH agent failed or declined to sign with identity; trying next"
+                );
+                last_signer_error = Some(e.to_string());
+            }
+        }
+    }
+
+    if let Some(result) = last_result {
+        return Ok(result);
+    }
+    if let Some(err) = last_signer_error {
+        return Err(PsrpError::protocol(format!("SSH agent auth: {err}")));
+    }
+    Ok(russh::client::AuthResult::Failure {
+        remaining_methods: russh::MethodSet::empty(),
+        partial_success: false,
+    })
 }
 
 /// Run `fut` bounded by an optional `deadline` (`None` when adding the timeout
@@ -1888,5 +2060,281 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(val, 42);
+    }
+
+    // ---------- Lot 1C: SSH agent authentication tests ----------
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_connect_reports_missing_or_bad_socket() {
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(2));
+        let err = connect_agent_unix_path(None, deadline).await.err().unwrap();
+        assert!(err.to_string().contains("SSH_AUTH_SOCK"), "{err}");
+
+        let err = connect_agent_unix_path(Some(OsStr::new("")), deadline)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("SSH_AUTH_SOCK"), "{err}");
+
+        let missing = std::env::temp_dir().join(format!("psrp-rs-no-agent-{}", Uuid::new_v4()));
+        let err = connect_agent_unix_path(Some(missing.as_os_str()), deadline)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("SSH agent connect"), "{err}");
+    }
+
+    /// Minimal in-process SSH server for testing `SshAuth::Agent` over an
+    /// in-memory `tokio::io::DuplexStream` (zero TCP sockets).
+    struct TestSshServerHandler {
+        accepted_key: Option<ssh_key::PublicKey>,
+    }
+
+    impl russh::server::Handler for TestSshServerHandler {
+        type Error = russh::Error;
+
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "signature is fixed by russh::server::Handler"
+        )]
+        async fn auth_publickey(
+            &mut self,
+            _user: &str,
+            key: russh::server::VerifiedPublicKey<'_>,
+        ) -> std::result::Result<russh::server::Auth, Self::Error> {
+            let matches = self
+                .accepted_key
+                .as_ref()
+                .is_some_and(|expected| expected.key_data() == key.public_key.key_data());
+            if matches {
+                Ok(russh::server::Auth::Accept)
+            } else {
+                Ok(russh::server::Auth::reject())
+            }
+        }
+    }
+
+    /// Connect an in-memory SSH client handle to a local `russh::server`
+    /// accepting `accepted_key`.
+    async fn spawn_in_memory_ssh_handle(
+        accepted_key: Option<ssh_key::PublicKey>,
+    ) -> russh::client::Handle<ClientHandler> {
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let server_cfg = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(0),
+            auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            ..russh::server::Config::default()
+        });
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let handler = TestSshServerHandler { accepted_key };
+            let _ = russh::server::run_stream(server_cfg, server_io, handler).await;
+        });
+
+        let client_cfg = Arc::new(russh::client::Config::default());
+        let handler = ClientHandler {
+            host: "in-memory".into(),
+            port: 22,
+            policy: HostKeyPolicy::AcceptAny,
+        };
+        russh::client::connect_stream(client_cfg, client_io, handler)
+            .await
+            .expect("in-memory SSH handshake")
+    }
+
+    /// Spawn a minimal in-memory SSH agent over `tokio::io::DuplexStream`
+    /// holding `keys`. Records the `flags` field of every `SIGN_REQUEST` it
+    /// serves. When `decline_first` is true, responds with `FAILURE` to the
+    /// first sign request so multi-key fallback on signer failure is exercised.
+    fn spawn_mock_agent(
+        keys: Vec<russh::keys::PrivateKey>,
+        hang: bool,
+        decline_first: bool,
+    ) -> (
+        AgentClient<tokio::io::DuplexStream>,
+        Arc<std::sync::Mutex<Vec<u32>>>,
+    ) {
+        use russh::keys::signature::Signer as _;
+        use russh::keys::ssh_encoding::{Decode, Encode};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const SSH_AGENT_FAILURE: u8 = 5;
+        const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
+        const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
+        const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
+        const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
+        const SSH_AGENT_RSA_SHA2_256: u32 = 2;
+        const SSH_AGENT_RSA_SHA2_512: u32 = 4;
+
+        let seen_flags = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flags_log = Arc::clone(&seen_flags);
+        let (mut server, client) = tokio::io::duplex(64 * 1024);
+
+        tokio::spawn(async move {
+            let mut declined_once = false;
+            loop {
+                let mut len_buf = [0u8; 4];
+                if server.read_exact(&mut len_buf).await.is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len];
+                if server.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                let mut reply = Vec::new();
+                match body.first().copied() {
+                    Some(SSH_AGENTC_REQUEST_IDENTITIES) => {
+                        reply.push(SSH_AGENT_IDENTITIES_ANSWER);
+                        (keys.len() as u32).encode(&mut reply).unwrap();
+                        for key in &keys {
+                            let blob = key.public_key().to_bytes().unwrap();
+                            blob.encode(&mut reply).unwrap();
+                            "test-key".encode(&mut reply).unwrap();
+                        }
+                    }
+                    Some(SSH_AGENTC_SIGN_REQUEST) => {
+                        let mut reader = &body[1..];
+                        let blob = Vec::<u8>::decode(&mut reader).unwrap();
+                        let data = Vec::<u8>::decode(&mut reader).unwrap();
+                        let flags = u32::decode(&mut reader).unwrap();
+                        flags_log.lock().unwrap().push(flags);
+
+                        if decline_first && !declined_once {
+                            declined_once = true;
+                            reply.push(SSH_AGENT_FAILURE);
+                        } else if let Some(key) = keys
+                            .iter()
+                            .find(|k| k.public_key().to_bytes().unwrap() == blob)
+                        {
+                            let sig = match key.key_data() {
+                                ssh_key::private::KeypairData::Rsa(rsa_kp) => {
+                                    let hash = if flags & SSH_AGENT_RSA_SHA2_512 != 0 {
+                                        Some(HashAlg::Sha512)
+                                    } else if flags & SSH_AGENT_RSA_SHA2_256 != 0 {
+                                        Some(HashAlg::Sha256)
+                                    } else {
+                                        None
+                                    };
+                                    (rsa_kp, hash).try_sign(&data).unwrap()
+                                }
+                                other => other.try_sign(&data).unwrap(),
+                            };
+                            let mut sig_bytes = Vec::new();
+                            sig.encode(&mut sig_bytes).unwrap();
+                            reply.push(SSH_AGENT_SIGN_RESPONSE);
+                            sig_bytes.encode(&mut reply).unwrap();
+                        } else {
+                            reply.push(SSH_AGENT_FAILURE);
+                        }
+                    }
+                    _ => reply.push(SSH_AGENT_FAILURE),
+                }
+                let frame_len = (reply.len() as u32).to_be_bytes();
+                if server.write_all(&frame_len).await.is_err()
+                    || server.write_all(&reply).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        (AgentClient::connect(client), seen_flags)
+    }
+
+    #[tokio::test]
+    async fn agent_auth_rejects_empty_agent() {
+        let mut handle = spawn_in_memory_ssh_handle(None).await;
+        let (mut agent, _) = spawn_mock_agent(Vec::new(), false, false);
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(5));
+
+        let err = authenticate_with_agent_client(&mut handle, "alice", &mut agent, deadline)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no identities"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn agent_auth_succeeds_with_ed25519_and_falls_back_past_rejected_key() {
+        let wrong_key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let right_key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+
+        let mut handle = spawn_in_memory_ssh_handle(Some(right_key.public_key().clone())).await;
+        let (mut agent, _) = spawn_mock_agent(vec![wrong_key, right_key], false, false);
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(5));
+
+        let result = authenticate_with_agent_client(&mut handle, "alice", &mut agent, deadline)
+            .await
+            .unwrap();
+        assert!(result.success(), "expected auth success, got {result:?}");
+    }
+
+    #[tokio::test]
+    async fn agent_auth_negotiates_rsa_sha2_and_authenticates() {
+        let rsa_key = russh::keys::PrivateKey::random(
+            &mut rand::rng(),
+            ssh_key::Algorithm::Rsa { hash: None },
+        )
+        .unwrap();
+        let mut handle = spawn_in_memory_ssh_handle(Some(rsa_key.public_key().clone())).await;
+        let (mut agent, seen_flags) = spawn_mock_agent(vec![rsa_key], false, false);
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(10));
+
+        let result = authenticate_with_agent_client(&mut handle, "alice", &mut agent, deadline)
+            .await
+            .unwrap();
+        assert!(
+            result.success(),
+            "expected RSA agent auth success, got {result:?}"
+        );
+
+        let flags = seen_flags.lock().unwrap().clone();
+        assert_eq!(flags.len(), 1, "expected one sign request, got {flags:?}");
+        // RFC 8332: RSA-SHA2-256 (2) or RSA-SHA2-512 (4) must have been negotiated.
+        assert!(
+            flags[0] & (2 | 4) != 0,
+            "expected RSA-SHA2 negotiation flag, got flags={}",
+            flags[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_auth_continues_when_agent_declines_first_key_and_fails_cleanly_if_none_accepted()
+    {
+        let declined_key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        let fallback_key =
+            russh::keys::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+
+        // First key is accepted by the server so the agent is asked to sign,
+        // declines it, and auth continues to the second key which is rejected.
+        let mut handle = spawn_in_memory_ssh_handle(Some(declined_key.public_key().clone())).await;
+        let (mut agent, _) = spawn_mock_agent(vec![declined_key, fallback_key], false, true);
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(5));
+
+        let result = authenticate_with_agent_client(&mut handle, "alice", &mut agent, deadline)
+            .await
+            .unwrap();
+        assert!(!result.success(), "expected auth failure, got {result:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn agent_auth_respects_connect_timeout_deadline() {
+        let mut handle = spawn_in_memory_ssh_handle(None).await;
+        let (mut agent, _) = spawn_mock_agent(Vec::new(), true, false);
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(2));
+
+        let err = authenticate_with_agent_client(&mut handle, "alice", &mut agent, deadline)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 }
