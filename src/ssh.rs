@@ -61,6 +61,7 @@
 //! # }
 //! ```
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -89,9 +90,11 @@ use crate::transport::PsrpTransport;
 /// Host-key validation policy for [`SshPsrpTransport`].
 ///
 /// The default ([`HostKeyPolicy::default`]) consults
-/// `~/.ssh/known_hosts`. To opt out of validation entirely you must
-/// explicitly select [`HostKeyPolicy::AcceptAny`] — this is intentional
-/// so that misconfiguration cannot silently turn into a MITM hole.
+/// `~/.ssh/known_hosts` (using `HOME`, or `USERPROFILE` on Windows, and
+/// failing closed if neither is an absolute path). To opt out of validation
+/// entirely you must explicitly select [`HostKeyPolicy::AcceptAny`] — this
+/// is intentional so that misconfiguration cannot silently turn into a MITM
+/// hole.
 #[derive(Clone, Debug)]
 pub enum HostKeyPolicy {
     /// Accept only a key whose SHA-256 fingerprint matches the provided
@@ -119,11 +122,31 @@ pub enum HostKeyPolicy {
     AcceptAny,
 }
 
+/// Resolve the default `known_hosts` path from `HOME` (Unix) or
+/// `USERPROFILE` (Windows).
+///
+/// Returns an empty [`PathBuf`] whenever neither variable is set or the
+/// resolved directory is not absolute, so [`HostKeyPolicy::default`] never
+/// falls back to a relative `.ssh/known_hosts` in the current working
+/// directory.
+fn default_known_hosts_path(home: Option<&OsStr>, userprofile: Option<&OsStr>) -> PathBuf {
+    for candidate in [home, userprofile].into_iter().flatten() {
+        let dir = Path::new(candidate);
+        if dir.is_absolute() {
+            return dir.join(".ssh").join("known_hosts");
+        }
+    }
+    PathBuf::new()
+}
+
 impl Default for HostKeyPolicy {
     fn default() -> Self {
-        let mut path = std::env::var_os("HOME").map_or_default(PathBuf::from);
-        path.push(".ssh/known_hosts");
-        Self::KnownHosts(path)
+        let home = std::env::var_os("HOME");
+        let userprofile = std::env::var_os("USERPROFILE");
+        Self::KnownHosts(default_known_hosts_path(
+            home.as_deref(),
+            userprofile.as_deref(),
+        ))
     }
 }
 
@@ -137,10 +160,15 @@ impl Default for HostKeyPolicy {
 /// ```
 /// use psrp_rs::ssh::{HostKeyPolicy, SshAuth, SshConfig};
 ///
-/// let config = SshConfig::new("win-host", "admin", SshAuth::Agent)
+/// let config = SshConfig::new("win-host", "admin", SshAuth::Password("s3cret".into()))
 ///     .with_port(2222)
 ///     .with_host_key_policy(HostKeyPolicy::AcceptAny);
 /// ```
+///
+/// Note that [`SshConfig::default`] sets `auth` to [`SshAuth::Agent`],
+/// which is not yet implemented and is refused by
+/// [`SshPsrpTransport::connect`]; pass [`SshAuth::Password`] or
+/// [`SshAuth::PrivateKey`] to [`SshConfig::new`].
 ///
 /// The fields stay public, so an existing value can still be read and
 /// mutated directly. The point of the attribute is that adding a field
@@ -161,7 +189,8 @@ pub struct SshConfig {
     pub auth: SshAuth,
     /// SSH subsystem name (default `"powershell"`).
     pub subsystem: String,
-    /// TCP connect timeout.
+    /// Overall connection setup timeout (TCP connect, SSH handshake,
+    /// authentication, channel open, and subsystem startup).
     pub connect_timeout: Duration,
     /// How long to wait for `pwsh` to acknowledge a request (default 60 s),
     /// the opening of the runspace pool included: the server acknowledges
@@ -170,7 +199,8 @@ pub struct SshConfig {
     /// overloaded host can delay. Must not be zero.
     pub ack_timeout: Duration,
     /// Host-key validation policy. Defaults to
-    /// [`HostKeyPolicy::default`] which checks `~/.ssh/known_hosts`.
+    /// [`HostKeyPolicy::default`] which checks `~/.ssh/known_hosts`
+    /// (`HOME` or `USERPROFILE`, fail-closed if unset).
     pub host_key_policy: HostKeyPolicy,
 }
 
@@ -271,7 +301,9 @@ pub enum SshAuth {
         /// Passphrase of an encrypted key file; `None` for a plain one.
         passphrase: Option<SecretString>,
     },
-    /// Use the running SSH agent.
+    /// Use the running SSH agent (**not yet implemented**:
+    /// [`SshPsrpTransport::connect`] returns an error; use
+    /// [`SshAuth::Password`] or [`SshAuth::PrivateKey`] instead).
     Agent,
 }
 
@@ -299,7 +331,7 @@ struct ClientHandler {
 impl russh::client::Handler for ClientHandler {
     type Error = russh::Error;
 
-    #[allow(
+    #[expect(
         clippy::unused_async_trait_impl,
         reason = "signature is fixed by russh::client::Handler"
     )]
@@ -438,38 +470,59 @@ impl SshPsrpTransport {
                 "invalid SSH config: ack_timeout must not be zero",
             ));
         }
-        let ssh_config = russh::client::Config::default();
+        let ssh_config = russh::client::Config {
+            keepalive_interval: Some(Duration::from_secs(30)),
+            ..russh::client::Config::default()
+        };
+        let target_host = connect_host(&config.host);
         let addr = format!("{}:{}", config.host, config.port);
         debug!(%addr, "SSH: connecting");
+        let deadline = tokio::time::Instant::now().checked_add(config.connect_timeout);
 
         let handler = ClientHandler {
             host: config.host.clone(),
             port: config.port,
             policy: config.host_key_policy.clone(),
         };
-        let mut handle = tokio::time::timeout(
-            config.connect_timeout,
-            russh::client::connect(Arc::new(ssh_config), &addr, handler),
+        let mut handle = with_deadline(
+            deadline,
+            russh::client::connect(Arc::new(ssh_config), (target_host, config.port), handler),
+            || PsrpError::protocol(format!("SSH connect timeout to {addr}")),
         )
-        .await
-        .map_err(|_| PsrpError::protocol(format!("SSH connect timeout to {addr}")))?
+        .await?
         .map_err(|e| PsrpError::protocol(format!("SSH connect: {e}")))?;
 
         // Authenticate
         let authenticated = match &config.auth {
-            SshAuth::Password(pw) => handle
-                .authenticate_password(&config.username, pw.expose_secret())
-                .await
-                .map_err(|e| PsrpError::protocol(format!("SSH password auth: {e}")))?,
+            SshAuth::Password(pw) => with_deadline(
+                deadline,
+                handle.authenticate_password(&config.username, pw.expose_secret()),
+                || PsrpError::protocol("SSH password auth timed out"),
+            )
+            .await?
+            .map_err(|e| PsrpError::protocol(format!("SSH password auth: {e}")))?,
             SshAuth::PrivateKey { path, passphrase } => {
                 let passphrase = passphrase.as_ref().map(ExposeSecret::expose_secret);
                 let private_key = russh::keys::load_secret_key(path, passphrase)
                     .map_err(|e| PsrpError::protocol(format!("SSH key load: {e}")))?;
-                let key = PrivateKeyWithHashAlg::new(Arc::new(private_key), None);
-                handle
-                    .authenticate_publickey(&config.username, key)
-                    .await
-                    .map_err(|e| PsrpError::protocol(format!("SSH pubkey auth: {e}")))?
+                let hash_alg = if private_key.algorithm().is_rsa() {
+                    with_deadline(deadline, handle.best_supported_rsa_hash(), || {
+                        PsrpError::protocol("SSH RSA hash negotiation timed out")
+                    })
+                    .await?
+                    .map_err(|e| PsrpError::protocol(format!("SSH RSA hash negotiation: {e}")))?
+                    .flatten()
+                } else {
+                    None
+                };
+                let key = PrivateKeyWithHashAlg::new(Arc::new(private_key), hash_alg);
+                with_deadline(
+                    deadline,
+                    handle.authenticate_publickey(&config.username, key),
+                    || PsrpError::protocol("SSH pubkey auth timed out"),
+                )
+                .await?
+                .map_err(|e| PsrpError::protocol(format!("SSH pubkey auth: {e}")))?
             }
             SshAuth::Agent => {
                 return Err(PsrpError::protocol(
@@ -484,43 +537,50 @@ impl SshPsrpTransport {
         debug!("SSH: authenticated");
 
         // Open channel + request subsystem
-        let mut channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|e| PsrpError::protocol(format!("SSH channel open: {e}")))?;
+        let mut channel = with_deadline(deadline, handle.channel_open_session(), || {
+            PsrpError::protocol("SSH channel open timed out")
+        })
+        .await?
+        .map_err(|e| PsrpError::protocol(format!("SSH channel open: {e}")))?;
 
-        channel
-            .request_subsystem(true, &config.subsystem)
-            .await
-            .map_err(|e| PsrpError::protocol(format!("SSH subsystem request: {e}")))?;
+        with_deadline(
+            deadline,
+            channel.request_subsystem(true, &config.subsystem),
+            || PsrpError::protocol("SSH subsystem request timed out"),
+        )
+        .await?
+        .map_err(|e| PsrpError::protocol(format!("SSH subsystem request: {e}")))?;
 
         // `request_subsystem` does not wait for the reply: it arrives as a
         // message on the channel, possibly after the first stdout bytes.
         let mut pending = Vec::new();
-        tokio::time::timeout(config.connect_timeout, async {
-            loop {
-                match channel.wait().await {
-                    Some(ChannelMsg::Success) => return Ok(()),
-                    Some(ChannelMsg::Failure) => {
-                        return Err(PsrpError::protocol(format!(
-                            "SSH server refused the '{}' subsystem",
-                            config.subsystem
-                        )));
+        with_deadline(
+            deadline,
+            async {
+                loop {
+                    match channel.wait().await {
+                        Some(ChannelMsg::Success) => return Ok(()),
+                        Some(ChannelMsg::Failure) => {
+                            return Err(PsrpError::protocol(format!(
+                                "SSH server refused the '{}' subsystem",
+                                config.subsystem
+                            )));
+                        }
+                        Some(ChannelMsg::Data { data }) => {
+                            append_pre_reply_output(&mut pending, &data)?;
+                        }
+                        Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+                            return Err(PsrpError::protocol(
+                                "SSH channel closed before the subsystem started",
+                            ));
+                        }
+                        Some(_) => {}
                     }
-                    Some(ChannelMsg::Data { data }) => {
-                        append_pre_reply_output(&mut pending, &data)?;
-                    }
-                    Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
-                        return Err(PsrpError::protocol(
-                            "SSH channel closed before the subsystem started",
-                        ));
-                    }
-                    Some(_) => {}
                 }
-            }
-        })
-        .await
-        .map_err(|_| PsrpError::protocol("SSH subsystem request timed out"))??;
+            },
+            || PsrpError::protocol("SSH subsystem request timed out"),
+        )
+        .await??;
         debug!(subsystem = %config.subsystem, "SSH: subsystem opened");
 
         let (read, write) = channel.split();
@@ -588,6 +648,32 @@ impl Drop for SshPsrpTransport {
         if !self.closed {
             warn!("SshPsrpTransport dropped without close — SSH session may leak");
         }
+    }
+}
+
+/// Strip outer brackets (`[host]` -> `host`) before passing `(host, port)` to
+/// `ToSocketAddrs`, so bracketed and bare IPv6/IPv4 addresses resolve cleanly.
+fn connect_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Run `fut` bounded by an optional `deadline` (`None` when adding the timeout
+/// overflows `Instant`).
+async fn with_deadline<F, T>(
+    deadline: Option<tokio::time::Instant>,
+    fut: F,
+    on_timeout: impl FnOnce() -> PsrpError,
+) -> Result<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, fut)
+            .await
+            .map_err(|_| on_timeout()),
+        None => Ok(fut.await),
     }
 }
 
@@ -661,6 +747,11 @@ fn verify_against_known_hosts(
     port: u16,
     key: &ssh_key::PublicKey,
 ) -> std::result::Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err(
+            "HOME/USERPROFILE not set; configure HostKeyPolicy::KnownHosts explicitly".to_string(),
+        );
+    }
     let contents = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read known_hosts file {}: {e}", path.display()))?;
     match known_hosts_verdict(&contents, host, port, key) {
@@ -757,10 +848,7 @@ pub(crate) fn known_hosts_lookup_name(host: &str, port: u16) -> String {
 /// `[2001:DB8:0::1]` is `2001:db8::1`), as the resolver reads it and
 /// ssh(1) rewrites it; any other host in lower case.
 fn canonical_host(host: &str) -> String {
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
+    let unbracketed = connect_host(host);
     if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
         return ip.to_string();
     }
@@ -931,8 +1019,7 @@ pub(crate) fn host_matches_hashed(salt: &[u8], expected: &[u8; 20], host: &str) 
         Err(_) => return false,
     };
     mac.update(host.as_bytes());
-    let computed = mac.finalize().into_bytes();
-    constant_time_eq(computed.as_slice(), expected)
+    mac.verify_slice(expected).is_ok()
 }
 
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -940,10 +1027,11 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xor = std::hint::black_box(x) ^ std::hint::black_box(y);
+        diff = std::hint::black_box(diff | xor);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -1687,5 +1775,88 @@ mod tests {
             SshConfig::new("a,b", "u", SshAuth::Agent).with_connect_timeout(Duration::from_secs(2));
         let err = SshPsrpTransport::connect(config).await.unwrap_err();
         assert!(err.to_string().contains("invalid SSH host"), "{err}");
+    }
+
+    #[test]
+    fn default_known_hosts_path_never_falls_back_to_relative() {
+        let home = std::env::temp_dir().join("psrp_home");
+        let profile = std::env::temp_dir().join("psrp_profile");
+        assert!(home.is_absolute());
+        assert!(profile.is_absolute());
+
+        // Prefer HOME when it is absolute.
+        assert_eq!(
+            default_known_hosts_path(Some(home.as_os_str()), Some(profile.as_os_str())),
+            home.join(".ssh").join("known_hosts")
+        );
+        // Fall back to USERPROFILE when HOME is unset, empty, or relative.
+        for bad_home in [None, Some(OsStr::new("")), Some(OsStr::new("relative/dir"))] {
+            assert_eq!(
+                default_known_hosts_path(bad_home, Some(profile.as_os_str())),
+                profile.join(".ssh").join("known_hosts")
+            );
+        }
+        // Never produce a relative `.ssh/known_hosts` when neither is usable.
+        for (h, p) in [
+            (None, None),
+            (Some(OsStr::new("")), Some(OsStr::new(""))),
+            (Some(OsStr::new("rel")), None),
+            (None, Some(OsStr::new("rel"))),
+        ] {
+            let resolved = default_known_hosts_path(h, p);
+            assert!(resolved.as_os_str().is_empty(), "got {resolved:?}");
+        }
+    }
+
+    #[test]
+    fn known_hosts_empty_path_fails_closed_with_clear_error() {
+        let key: ssh_key::PublicKey = KEY.parse().unwrap();
+        let policy = HostKeyPolicy::KnownHosts(PathBuf::new());
+        let err = verify_host_key(&policy, "example.com", 22, &key).unwrap_err();
+        assert!(err.contains("HOME/USERPROFILE"), "{err}");
+        assert!(err.contains("HostKeyPolicy::KnownHosts"), "{err}");
+    }
+
+    #[test]
+    fn connect_host_strips_outer_brackets() {
+        assert_eq!(connect_host("example.com"), "example.com");
+        assert_eq!(connect_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(connect_host("[127.0.0.1]"), "127.0.0.1");
+        assert_eq!(connect_host("2001:db8::1"), "2001:db8::1");
+        assert_eq!(connect_host("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(connect_host("[fe80::1%eth0]"), "fe80::1%eth0");
+        assert_eq!(connect_host("[unclosed"), "[unclosed");
+        assert_eq!(connect_host("unopened]"), "unopened]");
+    }
+
+    #[test]
+    fn host_matches_hashed_rejects_tampered_digest() {
+        let host = "host.example.com";
+        let salt = [0x42u8; 20];
+        let mut mac = Hmac::<Sha1>::new_from_slice(&salt).unwrap();
+        mac.update(host.as_bytes());
+        let expected: [u8; 20] = mac.finalize().into_bytes().into();
+        assert!(host_matches_hashed(&salt, &expected, host));
+        for i in 0..expected.len() {
+            let mut tampered = expected;
+            tampered[i] ^= 0x01;
+            assert!(!host_matches_hashed(&salt, &tampered, host), "byte {i}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_deadline_times_out_pending_future() {
+        let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(5));
+        let err = with_deadline(deadline, std::future::pending::<()>(), || {
+            PsrpError::protocol("timed out")
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        let val = with_deadline(None, async { 42u8 }, || PsrpError::protocol("unexpected"))
+            .await
+            .unwrap();
+        assert_eq!(val, 42);
     }
 }
