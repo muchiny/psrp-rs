@@ -51,7 +51,9 @@
 //!
 //! Covered: the fragment and CLIXML codecs, opening a pool
 //! ([`RunspacePool::open_winrm`], [`RunspacePoolBuilder`]), running scripts or
-//! [`Pipeline`]s with every standard stream collected or streamed in real time
+//! [`Pipeline`]s sequentially or concurrently up to `max_runspaces` on one
+//! session ([`ConcurrentRunspacePool`], [`ConcurrentPipelineHandle`]), every
+//! standard stream collected or streamed in real time
 //! ([`PipelineHandle::next_event`], [`PipelineEvent`]), pipeline input
 //! streaming ([`Pipeline::with_input`], [`PipelineHandle::write_input`]),
 //! real PowerShell host callbacks ([`PsHost`], [`HostInfo`]), cancellation,
@@ -90,6 +92,7 @@
 
 pub mod blocking;
 pub mod clixml;
+pub mod concurrent;
 pub mod crypto;
 pub mod error;
 pub mod fragment;
@@ -115,6 +118,7 @@ pub use blocking::BlockingRunspacePool;
 pub use clixml::{
     MAX_NESTING_DEPTH, PsObject, PsValue, RefIdAllocator, parse_clixml, ps_host_info, to_clixml,
 };
+pub use concurrent::{ConcurrentPipelineHandle, ConcurrentRunspacePool};
 pub use crypto::{ClientSessionKey, SessionKey};
 pub use error::{PsrpError, Result};
 pub use host::{
@@ -134,7 +138,7 @@ pub use runspace::{
     RunspacePoolState, RunspacePoolStateMachine,
 };
 pub use shared::SharedRunspacePool;
-pub use transport::{PsrpTransport, WinrmPsrpTransport};
+pub use transport::{PsrpTransport, RecvChunk, WinrmPsrpTransport};
 
 // Re-export the `winrm-rs` types commonly needed by callers so they
 // don't have to depend on `winrm-rs` directly: the client, its

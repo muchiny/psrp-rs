@@ -633,6 +633,26 @@ impl PsrpTransport for SshPsrpTransport {
             .execute_pipeline(fragment_bytes, pipeline_id)
             .await
     }
+
+    fn set_concurrent_mode(&mut self, enabled: bool) {
+        self.inner.set_concurrent_mode(enabled);
+    }
+
+    async fn recv_next_chunk(&mut self) -> Result<crate::transport::RecvChunk> {
+        self.inner.recv_next_chunk().await
+    }
+
+    async fn signal_stop_pipeline(&mut self, pipeline_id: Uuid) -> Result<()> {
+        self.inner.signal_stop_pipeline(pipeline_id).await
+    }
+
+    async fn close_pipeline(&mut self, pipeline_id: Uuid) -> Result<()> {
+        self.inner.close_pipeline(pipeline_id).await
+    }
+
+    async fn abandon_pipeline_by_id(&mut self, pipeline_id: Uuid) {
+        self.inner.abandon_pipeline_by_id(pipeline_id).await;
+    }
 }
 
 impl Drop for SshPsrpTransport {

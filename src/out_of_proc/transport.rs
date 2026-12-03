@@ -79,6 +79,25 @@ impl<P: Pipe> PsrpTransport for OutOfProcTransport<P> {
             .send(pipeline_id, fragment_bytes)
             .await
     }
+
+    fn set_concurrent_mode(&mut self, enabled: bool) {
+        self.session.get_mut().set_concurrent_mode(enabled);
+    }
+
+    async fn signal_stop_pipeline(&mut self, pipeline_id: Uuid) -> Result<()> {
+        self.session.get_mut().signal_command(pipeline_id).await
+    }
+
+    async fn close_pipeline(&mut self, pipeline_id: Uuid) -> Result<()> {
+        self.session.get_mut().close_command(pipeline_id).await
+    }
+
+    async fn abandon_pipeline_by_id(&mut self, pipeline_id: Uuid) {
+        let session = self.session.get_mut();
+        if session.is_concurrent() {
+            let _ = session.close_command(pipeline_id).await;
+        }
+    }
 }
 
 #[cfg(test)]

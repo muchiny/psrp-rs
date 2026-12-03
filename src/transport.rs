@@ -8,13 +8,46 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll as TaskPoll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use indexmap::IndexMap;
 use tracing::{debug, warn};
+use uuid::Uuid;
 use winrm_rs::{RESOURCE_URI_PSRP, ReceiveOutput, Shell, SoapError, WinrmClient, WinrmError};
 
 use crate::error::{MAX_SERVER_MESSAGE_CHARS, PsrpError, Result, escape_remote_text};
+
+/// One receive outcome returned by [`PsrpTransport::recv_next_chunk`].
+#[derive(Debug)]
+pub enum RecvChunk {
+    /// Raw PSRP fragment bytes from either the shared/pool stream
+    /// (`pipeline_id: None`) or a dedicated per-pipeline stream
+    /// (`pipeline_id: Some(pid)`, on transports where
+    /// [`PsrpTransport::pipeline_has_its_own_stream`] is `true`).
+    Data {
+        /// Pipeline UUID for per-pipeline streams (WinRM), or `None` for the
+        /// shared/pool stream (OutOfProc / mock).
+        pipeline_id: Option<Uuid>,
+        /// Fragment bytes (may be empty on WinRM when a command ends with
+        /// `CommandState/Done` and no trailing stdout).
+        bytes: Vec<u8>,
+    },
+    /// A dedicated per-pipeline stream confirmed that the remote command was
+    /// removed after a stop signal (WinRM `InvalidSelectors`), affecting only
+    /// that pipeline and leaving sibling pipelines and the pool intact.
+    PipelineStopped(Uuid),
+    /// A dedicated per-pipeline stream encountered an error scoped to that
+    /// command, affecting only `pipeline_id`.
+    PipelineError {
+        /// Pipeline whose stream errored.
+        pipeline_id: Uuid,
+        /// Error reported for this command.
+        error: PsrpError,
+    },
+}
 
 /// Abstract transport used by the runspace pool and pipeline.
 ///
@@ -120,6 +153,66 @@ pub trait PsrpTransport: Send {
             "this transport does not implement disconnect_shell",
         ))
     }
+
+    /// Switch the transport into (or out of) multi-pipeline concurrent mode.
+    ///
+    /// In sequential mode (the default), transports may implicitly close or
+    /// replace a previous pipeline command when a new one starts. In
+    /// concurrent mode, multiple pipelines stay open simultaneously and the
+    /// caller explicitly calls [`close_pipeline`](Self::close_pipeline) (or
+    /// [`abandon_pipeline_by_id`](Self::abandon_pipeline_by_id)) as each
+    /// pipeline finishes. A wrapper transport must forward this.
+    fn set_concurrent_mode(&mut self, _enabled: bool) {}
+
+    /// Receive the next chunk across all active streams (the pool stream and
+    /// any open pipeline streams) in a cancel-safe manner.
+    ///
+    /// Transports that carry every pipeline on one multiplexed stream
+    /// (`OutOfProc`, mocks) inherit the default, which delegates to
+    /// [`recv_chunk`](Self::recv_chunk) with `pipeline_id: None`. Transports
+    /// with independent per-pipeline streams (`WinrmPsrpTransport`) override
+    /// this to poll the shell stream and every open command stream
+    /// concurrently. A wrapper transport must forward this.
+    async fn recv_next_chunk(&mut self) -> Result<RecvChunk> {
+        let bytes = self.recv_chunk().await?;
+        Ok(RecvChunk::Data {
+            pipeline_id: None,
+            bytes,
+        })
+    }
+
+    /// Ask the server to stop a specific pipeline by `pipeline_id`.
+    ///
+    /// Takes `&mut self` (like [`send_pipeline_fragment`](Self::send_pipeline_fragment))
+    /// so the default body can call [`signal_stop`](Self::signal_stop) without
+    /// requiring `Self: Sync`. Transports supporting concurrent pipelines
+    /// override this to target only `pipeline_id`. A wrapper transport must
+    /// forward this.
+    async fn signal_stop_pipeline(&mut self, pipeline_id: Uuid) -> Result<()> {
+        let _ = pipeline_id;
+        self.signal_stop().await
+    }
+
+    /// Release transport-side resources associated with a finished pipeline
+    /// `pipeline_id` (for example sending OutOfProc `<Close PSGuid='…'/>` or
+    /// dropping a WinRM command stream). A wrapper transport must forward
+    /// this.
+    async fn close_pipeline(&mut self, pipeline_id: Uuid) -> Result<()> {
+        let _ = pipeline_id;
+        Ok(())
+    }
+
+    /// Settle a specific pipeline `pipeline_id` whose reader gave up before
+    /// its terminal state, after [`signal_stop_pipeline`](Self::signal_stop_pipeline).
+    ///
+    /// Defaults to [`abandon_pipeline`](Self::abandon_pipeline). Transports
+    /// supporting concurrent pipelines override this so abandoning one
+    /// pipeline never disturbs sibling pipelines. A wrapper transport must
+    /// forward this.
+    async fn abandon_pipeline_by_id(&mut self, pipeline_id: Uuid) {
+        let _ = pipeline_id;
+        self.abandon_pipeline().await;
+    }
 }
 
 /// One future that survives its caller giving up.
@@ -188,6 +281,65 @@ impl<'c, T> Parked<'c, T> {
         let output = in_flight.as_mut().await;
         *self.slot() = None;
         output
+    }
+
+    /// Non-blocking single poll of the parked future, starting `start()` if
+    /// none is in flight yet. Returns `(Poll::Ready(out), started_fresh)` or
+    /// `(Poll::Pending, started_fresh)` so callers can timestamp fresh starts.
+    fn poll_drive<F>(
+        &mut self,
+        cx: &mut Context<'_>,
+        start: impl FnOnce() -> F,
+    ) -> (TaskPoll<T>, bool)
+    where
+        F: Future<Output = T> + Send + 'c,
+    {
+        let slot = self.slot();
+        let started_fresh = slot.is_none();
+        let in_flight = slot.get_or_insert_with(|| Box::pin(start()));
+        match in_flight.as_mut().poll(cx) {
+            TaskPoll::Ready(output) => {
+                *slot = None;
+                (TaskPoll::Ready(output), started_fresh)
+            }
+            TaskPoll::Pending => (TaskPoll::Pending, started_fresh),
+        }
+    }
+
+    /// Non-blocking single poll of a parked future through `&self`, releasing
+    /// the mutex before polling so no lock is ever held across `Future::poll`.
+    fn poll_finish_shared(&self, cx: &mut Context<'_>) -> TaskPoll<T> {
+        let mut fut = {
+            let mut guard = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(fut) = guard.take() else {
+                return TaskPoll::Pending;
+            };
+            fut
+        };
+        match fut.as_mut().poll(cx) {
+            TaskPoll::Ready(output) => TaskPoll::Ready(output),
+            TaskPoll::Pending => {
+                let mut guard = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.is_none() {
+                    *guard = Some(fut);
+                }
+                TaskPoll::Pending
+            }
+        }
+    }
+
+    /// Discard through `&self` (used when tearing down a shared signal slot).
+    fn discard_shared(&self) {
+        *self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -355,6 +507,45 @@ impl WinrmStreamState {
     }
 }
 
+/// Per-command stop signal state shared between `WinrmCommandStream` and the
+/// `&self` [`PsrpTransport::signal_stop_pipeline`] method.
+struct WinrmCommandSignal<'c> {
+    command_id: String,
+    stop: Parked<'c, std::result::Result<(), WinrmError>>,
+    stop_signalled: AtomicBool,
+}
+
+/// Independent WS-Man Receive stream state for one concurrent WinRM pipeline.
+struct WinrmCommandStream<'c> {
+    signal: Arc<WinrmCommandSignal<'c>>,
+    receive: Parked<'c, std::result::Result<ReceiveOutput, WinrmError>>,
+    receive_started: Option<Instant>,
+    done: bool,
+    end_awaited: bool,
+    timeouts: TimeoutStreak,
+    pacer: PollPacer,
+    resume_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl WinrmCommandStream<'_> {
+    fn discard_parked(&mut self) {
+        self.receive.discard();
+        self.signal.stop.discard_shared();
+        self.resume_sleep = None;
+    }
+}
+
+/// One resolved event from a single round of concurrent WinRM polling.
+enum ConcurrentWinrmEvent {
+    Shell(std::result::Result<ReceiveOutput, WinrmError>, Duration),
+    Command(
+        Uuid,
+        std::result::Result<ReceiveOutput, WinrmError>,
+        Duration,
+    ),
+    CommandStopError(Uuid, PsrpError),
+}
+
 /// Transport backed by a live `winrm_rs::Shell`.
 ///
 /// `recv_chunk` retries an empty long poll without limit, and a
@@ -374,7 +565,7 @@ pub struct WinrmPsrpTransport<'c> {
     /// flight in `stop`). The server then deletes the command, and answers
     /// the Receive in flight with `InvalidSelectors` instead of a final
     /// `PipelineState`: that fault means "stopped".
-    stop_signalled: std::sync::atomic::AtomicBool,
+    stop_signalled: AtomicBool,
     /// The end of `active_command` was waited for once after its stop (see
     /// [`finish_stopped_command`](Self::finish_stopped_command)): it is not
     /// waited for again.
@@ -385,12 +576,24 @@ pub struct WinrmPsrpTransport<'c> {
     stream: WinrmStreamState,
     /// When the next Receive may be sent after quick empty polls.
     resume_at: Option<tokio::time::Instant>,
+    /// Multi-pipeline concurrent mode (enabled by `ConcurrentRunspacePool`).
+    concurrent: bool,
+    /// Start instant of the currently parked shell Receive in concurrent mode.
+    shell_receive_started: Option<Instant>,
+    /// Active backoff sleep for the shell stream in concurrent mode.
+    shell_resume_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Active per-pipeline WinRM command streams in concurrent mode.
+    commands: IndexMap<Uuid, WinrmCommandStream<'c>>,
+    /// Round-robin cursor across `[shell, commands...]` for fair polling.
+    poll_cursor: usize,
 }
 
 impl std::fmt::Debug for WinrmPsrpTransport<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WinrmPsrpTransport")
             .field("active_command", &self.stream.active_command)
+            .field("concurrent", &self.concurrent)
+            .field("concurrent_commands", &self.commands.len())
             .field("has_shell", &self.shell.is_some())
             .field("done", &self.stream.done)
             .finish()
@@ -431,10 +634,15 @@ impl<'c> WinrmPsrpTransport<'c> {
             shell: Some(Arc::new(shell)),
             receive: Parked::new(),
             stop: Parked::new(),
-            stop_signalled: std::sync::atomic::AtomicBool::new(false),
+            stop_signalled: AtomicBool::new(false),
             end_awaited: false,
             stream: WinrmStreamState::default(),
             resume_at: None,
+            concurrent: false,
+            shell_receive_started: None,
+            shell_resume_sleep: None,
+            commands: IndexMap::new(),
+            poll_cursor: 0,
         })
     }
 
@@ -449,10 +657,15 @@ impl<'c> WinrmPsrpTransport<'c> {
             shell: Some(Arc::new(shell)),
             receive: Parked::new(),
             stop: Parked::new(),
-            stop_signalled: std::sync::atomic::AtomicBool::new(false),
+            stop_signalled: AtomicBool::new(false),
             end_awaited: false,
             stream: WinrmStreamState::default(),
             resume_at: None,
+            concurrent: false,
+            shell_receive_started: None,
+            shell_resume_sleep: None,
+            commands: IndexMap::new(),
+            poll_cursor: 0,
         })
     }
 
@@ -559,12 +772,255 @@ impl<'c> WinrmPsrpTransport<'c> {
     fn take_shell(&mut self) -> Result<Option<Shell<'c>>> {
         self.receive.discard();
         self.stop.discard();
+        self.shell_resume_sleep = None;
+        for (_, mut cmd) in self.commands.drain(..) {
+            cmd.discard_parked();
+        }
         let Some(shell) = self.shell.take() else {
             return Ok(None);
         };
         Arc::try_unwrap(shell)
             .map(Some)
             .map_err(|_| PsrpError::protocol("transport busy: the shell is still shared"))
+    }
+
+    /// Remove and clean up one concurrent command stream, discarding its
+    /// parked futures so its `Arc<Shell>` references are released immediately.
+    fn remove_concurrent_command(&mut self, pid: Uuid) -> Option<WinrmCommandStream<'c>> {
+        let mut cmd = self.commands.shift_remove(&pid)?;
+        cmd.discard_parked();
+        Some(cmd)
+    }
+
+    /// Poll the pool shell stream and every open concurrent command stream
+    /// simultaneously, returning the next delivered chunk or per-command event.
+    ///
+    /// Cancel-safe: every in-flight WS-Man Receive and stop signal stays parked
+    /// in its slot if this future is dropped by `tokio::select!`.
+    async fn recv_concurrent_chunk(&mut self) -> Result<RecvChunk> {
+        loop {
+            let shell = self
+                .shell
+                .as_ref()
+                .ok_or_else(|| PsrpError::protocol("transport closed"))?
+                .clone();
+
+            if self.stream.done && self.commands.values().all(|c| c.done) {
+                return Err(PsrpError::protocol("transport closed"));
+            }
+
+            let event = std::future::poll_fn(|cx| self.poll_concurrent_once(cx, &shell)).await;
+
+            match event {
+                ConcurrentWinrmEvent::CommandStopError(pid, err) => {
+                    if !still_stopping(&err)
+                        && let Some(cmd) = self.commands.get(&pid)
+                    {
+                        cmd.signal.stop_signalled.store(false, Ordering::SeqCst);
+                    }
+                    return Ok(RecvChunk::PipelineError {
+                        pipeline_id: pid,
+                        error: err,
+                    });
+                }
+                ConcurrentWinrmEvent::Shell(polled, elapsed) => {
+                    let step = receive_step(
+                        polled,
+                        false,
+                        &mut self.stream.timeouts,
+                        &mut self.stream.done,
+                    )?;
+                    let progressed = matches!(&step, Step::Deliver(b) if !b.is_empty());
+                    if let Some(delay) = self.stream.pacer.delay_after(elapsed, progressed) {
+                        self.shell_resume_sleep = Some(Box::pin(tokio::time::sleep(delay)));
+                    }
+                    if let Step::Deliver(bytes) = step
+                        && !bytes.is_empty()
+                    {
+                        return Ok(RecvChunk::Data {
+                            pipeline_id: None,
+                            bytes,
+                        });
+                    }
+                }
+                ConcurrentWinrmEvent::Command(pid, polled, elapsed) => {
+                    let Some(cmd) = self.commands.get_mut(&pid) else {
+                        continue;
+                    };
+                    let stop_signalled = cmd.signal.stop_signalled.load(Ordering::SeqCst);
+                    let outcome =
+                        receive_step(polled, stop_signalled, &mut cmd.timeouts, &mut cmd.done);
+                    match outcome {
+                        Err(PsrpError::Stopped) => {
+                            let _ = self.remove_concurrent_command(pid);
+                            return Ok(RecvChunk::PipelineStopped(pid));
+                        }
+                        Err(error) => {
+                            let _ = self.remove_concurrent_command(pid);
+                            return Ok(RecvChunk::PipelineError {
+                                pipeline_id: pid,
+                                error,
+                            });
+                        }
+                        Ok(step) => {
+                            let progressed = matches!(&step, Step::Deliver(b) if !b.is_empty());
+                            if let Some(delay) = cmd.pacer.delay_after(elapsed, progressed) {
+                                cmd.resume_sleep = Some(Box::pin(tokio::time::sleep(delay)));
+                            }
+                            let is_done = cmd.done;
+                            if is_done {
+                                let _ = self.remove_concurrent_command(pid);
+                            }
+                            if let Step::Deliver(bytes) = step {
+                                return Ok(RecvChunk::Data {
+                                    pipeline_id: Some(pid),
+                                    bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_concurrent_once(
+        &mut self,
+        cx: &mut Context<'_>,
+        shell: &Arc<Shell<'c>>,
+    ) -> TaskPoll<ConcurrentWinrmEvent> {
+        let total = self.commands.len().saturating_add(1);
+        let start = self.poll_cursor.rem_euclid(total);
+        for offset in 0..total {
+            let idx = start.saturating_add(offset).rem_euclid(total);
+            let next_cursor = idx.saturating_add(1).rem_euclid(total);
+            if idx == 0 {
+                if self.stream.done {
+                    continue;
+                }
+                if let Some(sleep) = self.shell_resume_sleep.as_mut() {
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        continue;
+                    }
+                    self.shell_resume_sleep = None;
+                }
+                let (polled, started_fresh) = self.receive.poll_drive(cx, || {
+                    let shell = Arc::clone(shell);
+                    async move {
+                        let sid = shell.shell_id().to_owned();
+                        shell.receive_next(&sid).await
+                    }
+                });
+                if started_fresh {
+                    self.shell_receive_started = Some(Instant::now());
+                }
+                if let TaskPoll::Ready(out) = polled {
+                    let elapsed = self
+                        .shell_receive_started
+                        .take()
+                        .map_or(Duration::ZERO, |s| s.elapsed());
+                    self.poll_cursor = next_cursor;
+                    return TaskPoll::Ready(ConcurrentWinrmEvent::Shell(out, elapsed));
+                }
+            } else if let Some(cmd_idx) = idx.checked_sub(1)
+                && let Some((&pid, cmd)) = self.commands.get_index_mut(cmd_idx)
+            {
+                if cmd.done {
+                    continue;
+                }
+                if let TaskPoll::Ready(Err(err)) = cmd.signal.stop.poll_finish_shared(cx) {
+                    self.poll_cursor = next_cursor;
+                    return TaskPoll::Ready(ConcurrentWinrmEvent::CommandStopError(
+                        pid,
+                        PsrpError::Winrm(err),
+                    ));
+                }
+                if let Some(sleep) = cmd.resume_sleep.as_mut() {
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        continue;
+                    }
+                    cmd.resume_sleep = None;
+                }
+                let (polled, started_fresh) = cmd.receive.poll_drive(cx, || {
+                    let shell = Arc::clone(shell);
+                    let target = cmd.signal.command_id.clone();
+                    async move { shell.receive_next(&target).await }
+                });
+                if started_fresh {
+                    cmd.receive_started = Some(Instant::now());
+                }
+                if let TaskPoll::Ready(out) = polled {
+                    let elapsed = cmd
+                        .receive_started
+                        .take()
+                        .map_or(Duration::ZERO, |s| s.elapsed());
+                    self.poll_cursor = next_cursor;
+                    return TaskPoll::Ready(ConcurrentWinrmEvent::Command(pid, out, elapsed));
+                }
+            }
+        }
+        TaskPoll::Pending
+    }
+
+    /// Drain a single stopped concurrent command to completion (bounded by
+    /// [`STOPPED_COMMAND_DRAIN`]) without disturbing any sibling command.
+    async fn finish_stopped_command_by_id(&mut self, pid: Uuid) {
+        let Some(mut cmd) = self.commands.shift_remove(&pid) else {
+            return;
+        };
+        let should_drain =
+            !cmd.done && !cmd.end_awaited && cmd.signal.stop_signalled.load(Ordering::SeqCst);
+        if should_drain && let Some(shell) = self.shell.clone() {
+            cmd.end_awaited = true;
+            let drain = async {
+                while !cmd.done {
+                    if let Some(sleep) = cmd.resume_sleep.take() {
+                        sleep.await;
+                    }
+                    let started = Instant::now();
+                    let target = cmd.signal.command_id.clone();
+                    let shell_ref = Arc::clone(&shell);
+                    let driven = std::future::poll_fn(|cx| {
+                        if let TaskPoll::Ready(Err(err)) = cmd.signal.stop.poll_finish_shared(cx) {
+                            return TaskPoll::Ready(Err(PsrpError::Winrm(err)));
+                        }
+                        let (polled, _) = cmd.receive.poll_drive(cx, || {
+                            let s = Arc::clone(&shell_ref);
+                            let t = target.clone();
+                            async move { s.receive_next(&t).await }
+                        });
+                        match polled {
+                            TaskPoll::Ready(out) => TaskPoll::Ready(Ok(out)),
+                            TaskPoll::Pending => TaskPoll::Pending,
+                        }
+                    })
+                    .await;
+                    let elapsed = started.elapsed();
+                    let polled = match driven {
+                        Ok(p) => p,
+                        Err(e) if still_stopping(&e) => continue,
+                        Err(_) => break,
+                    };
+                    match receive_step(polled, true, &mut cmd.timeouts, &mut cmd.done) {
+                        Ok(Step::Deliver(bytes)) if bytes.is_empty() => break,
+                        Ok(step) => {
+                            let progressed = matches!(&step, Step::Deliver(b) if !b.is_empty());
+                            if let Some(delay) = cmd.pacer.delay_after(elapsed, progressed) {
+                                cmd.resume_sleep = Some(Box::pin(tokio::time::sleep(delay)));
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            };
+            if tokio::time::timeout(STOPPED_COMMAND_DRAIN, drain)
+                .await
+                .is_err()
+            {
+                debug!(%pid, "PSRP stopped concurrent command: still running, left as it is");
+            }
+        }
+        cmd.discard_parked();
     }
 }
 
@@ -787,13 +1243,18 @@ impl PsrpTransport for WinrmPsrpTransport<'_> {
         Ok(())
     }
 
-    async fn send_pipeline_fragment(
-        &mut self,
-        bytes: &[u8],
-        pipeline_id: uuid::Uuid,
-    ) -> Result<()> {
+    async fn send_pipeline_fragment(&mut self, bytes: &[u8], pipeline_id: Uuid) -> Result<()> {
         let shell = self.shell()?;
-        let target = self.stream.pipeline_target(shell.shell_id(), pipeline_id)?;
+        let target: &str = if pipeline_id.is_nil() {
+            shell.shell_id()
+        } else if self.concurrent {
+            self.commands
+                .get(&pipeline_id)
+                .map(|cmd| cmd.signal.command_id.as_str())
+                .ok_or_else(|| PsrpError::protocol("no active pipeline command"))?
+        } else {
+            self.stream.pipeline_target(shell.shell_id(), pipeline_id)?
+        };
         shell.send_input(target, bytes, false).await?;
         Ok(())
     }
@@ -860,12 +1321,10 @@ impl PsrpTransport for WinrmPsrpTransport<'_> {
         }
     }
 
-    async fn execute_pipeline(
-        &mut self,
-        fragment_bytes: &[u8],
-        pipeline_id: uuid::Uuid,
-    ) -> Result<()> {
-        self.finish_stopped_command().await;
+    async fn execute_pipeline(&mut self, fragment_bytes: &[u8], pipeline_id: Uuid) -> Result<()> {
+        if !self.concurrent {
+            self.finish_stopped_command().await;
+        }
         let shell = self.shell()?;
         let b64 = crate::clixml::encode::base64_encode(fragment_bytes);
         // pypsrp sends: command("", arguments=[b64_first_frag], command_id=pipeline_id)
@@ -874,8 +1333,29 @@ impl PsrpTransport for WinrmPsrpTransport<'_> {
         let cmd_id = shell
             .start_command_with_id("", &[&b64], &pipeline_id.hyphenated().to_string())
             .await?;
-        debug!(cmd_id, "PSRP pipeline Execute started");
-        self.command_started(cmd_id);
+        debug!(cmd_id, %pipeline_id, concurrent = self.concurrent, "PSRP pipeline Execute started");
+        if self.concurrent {
+            let signal = Arc::new(WinrmCommandSignal {
+                command_id: cmd_id,
+                stop: Parked::new(),
+                stop_signalled: AtomicBool::new(false),
+            });
+            self.commands.insert(
+                pipeline_id,
+                WinrmCommandStream {
+                    signal,
+                    receive: Parked::new(),
+                    receive_started: None,
+                    done: false,
+                    end_awaited: false,
+                    timeouts: TimeoutStreak::default(),
+                    pacer: PollPacer::default(),
+                    resume_sleep: None,
+                },
+            );
+        } else {
+            self.command_started(cmd_id);
+        }
         Ok(())
     }
 
@@ -885,6 +1365,61 @@ impl PsrpTransport for WinrmPsrpTransport<'_> {
 
     async fn abandon_pipeline(&mut self) {
         self.finish_stopped_command().await;
+    }
+
+    fn set_concurrent_mode(&mut self, enabled: bool) {
+        self.concurrent = enabled;
+        if enabled {
+            // Ensure the shell stream starts fresh for pool-level polling.
+            self.stream.done = false;
+        }
+    }
+
+    async fn recv_next_chunk(&mut self) -> Result<RecvChunk> {
+        if self.concurrent {
+            self.recv_concurrent_chunk().await
+        } else {
+            let bytes = self.recv_chunk().await?;
+            Ok(RecvChunk::Data {
+                pipeline_id: None,
+                bytes,
+            })
+        }
+    }
+
+    async fn signal_stop_pipeline(&mut self, pipeline_id: Uuid) -> Result<()> {
+        if !self.concurrent {
+            return self.signal_stop().await;
+        }
+        let shell = self
+            .shell
+            .as_ref()
+            .ok_or_else(|| PsrpError::protocol("transport closed"))?;
+        let Some(cmd) = self.commands.get(&pipeline_id) else {
+            return Ok(());
+        };
+        let signal_slot = Arc::clone(&cmd.signal);
+        let shell = Arc::clone(shell);
+        let cmd_id = signal_slot.command_id.clone();
+        let signal = Box::pin(async move { shell.signal_ctrl_c(&cmd_id).await });
+        if let Some(answer) = signal_within(&signal_slot.stop, STOP_SIGNAL_GRACE, signal).await {
+            answer?;
+        }
+        signal_slot.stop_signalled.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn close_pipeline(&mut self, pipeline_id: Uuid) -> Result<()> {
+        let _ = self.remove_concurrent_command(pipeline_id);
+        Ok(())
+    }
+
+    async fn abandon_pipeline_by_id(&mut self, pipeline_id: Uuid) {
+        if self.concurrent {
+            self.finish_stopped_command_by_id(pipeline_id).await;
+        } else {
+            self.finish_stopped_command().await;
+        }
     }
 
     /// Returns once the server has answered the signal, or after half a
@@ -974,9 +1509,10 @@ impl crate::runspace::RunspacePoolBuilder {
 #[cfg(any(test, feature = "__internal"))]
 #[doc(hidden)]
 pub mod mock {
-    use super::{PsrpError, PsrpTransport, Result, async_trait};
+    use super::{PsrpError, PsrpTransport, RecvChunk, Result, async_trait};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex, PoisonError};
+    use tokio::sync::Notify;
     use uuid::Uuid;
 
     /// In-memory transport used by the test suite.
@@ -992,11 +1528,23 @@ pub mod mock {
         pub pipeline_sends: Arc<Mutex<Vec<Uuid>>>,
         /// Pipeline ids passed to `execute_pipeline`, in call order.
         pub pipeline_starts: Arc<Mutex<Vec<Uuid>>>,
+        /// Pipeline ids passed to `signal_stop_pipeline`, in call order.
+        pub stopped_pipelines: Arc<Mutex<Vec<Uuid>>>,
+        /// Pipeline ids passed to `close_pipeline`, in call order.
+        pub closed_pipelines: Arc<Mutex<Vec<Uuid>>>,
+        /// Pipeline ids passed to `abandon_pipeline_by_id`, in call order.
+        pub abandoned_pipelines: Arc<Mutex<Vec<Uuid>>>,
         /// How many times `abandon_pipeline` was called.
         pub abandoned: Arc<Mutex<u32>>,
         /// What `pipeline_has_its_own_stream` answers (false by default,
         /// like a transport with one stream).
         pub own_stream_per_pipeline: Arc<Mutex<bool>>,
+        /// Tagged concurrent chunks pushed via `push_incoming_for` / `push_pipeline_stopped`.
+        concurrent_inbox: Arc<Mutex<VecDeque<RecvChunk>>>,
+        /// When `true` (set by `set_concurrent_mode(true)`), `recv_next_chunk`
+        /// awaits incoming data instead of immediately erroring on empty inbox.
+        wait_when_empty: Arc<Mutex<bool>>,
+        notify: Arc<Notify>,
     }
 
     impl MockTransport {
@@ -1009,6 +1557,42 @@ pub mod mock {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push_back(bytes);
+            self.notify.notify_waiters();
+        }
+
+        pub fn push_incoming_for(&self, pipeline_id: Uuid, bytes: Vec<u8>) {
+            self.concurrent_inbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(RecvChunk::Data {
+                    pipeline_id: Some(pipeline_id),
+                    bytes,
+                });
+            self.notify.notify_waiters();
+        }
+
+        pub fn push_pipeline_stopped(&self, pipeline_id: Uuid) {
+            self.concurrent_inbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(RecvChunk::PipelineStopped(pipeline_id));
+            self.notify.notify_waiters();
+        }
+
+        pub fn push_pipeline_error(&self, pipeline_id: Uuid, error: PsrpError) {
+            self.concurrent_inbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(RecvChunk::PipelineError { pipeline_id, error });
+            self.notify.notify_waiters();
+        }
+
+        pub fn push_fail_recv(&self, err: PsrpError) {
+            *self
+                .fail_recv
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(err);
+            self.notify.notify_waiters();
         }
 
         pub fn sent(&self) -> Vec<Vec<u8>> {
@@ -1027,6 +1611,27 @@ pub mod mock {
 
         pub fn pipeline_starts(&self) -> Vec<Uuid> {
             self.pipeline_starts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        pub fn stopped_pipelines(&self) -> Vec<Uuid> {
+            self.stopped_pipelines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        pub fn closed_pipelines(&self) -> Vec<Uuid> {
+            self.closed_pipelines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        pub fn abandoned_pipelines(&self) -> Vec<Uuid> {
+            self.abandoned_pipelines
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
@@ -1113,6 +1718,87 @@ pub mod mock {
         async fn disconnect_shell(&mut self) -> Result<String> {
             *self.closed.lock().unwrap_or_else(PoisonError::into_inner) = true;
             Ok("MOCK-SHELL-ID".into())
+        }
+
+        fn set_concurrent_mode(&mut self, enabled: bool) {
+            *self
+                .wait_when_empty
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = enabled;
+            self.notify.notify_waiters();
+        }
+
+        async fn recv_next_chunk(&mut self) -> Result<RecvChunk> {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                if let Some(e) = self
+                    .fail_recv
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    return Err(e);
+                }
+                if let Some(chunk) = self
+                    .concurrent_inbox
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front()
+                {
+                    return Ok(chunk);
+                }
+                if let Some(bytes) = self
+                    .inbox
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front()
+                {
+                    return Ok(RecvChunk::Data {
+                        pipeline_id: None,
+                        bytes,
+                    });
+                }
+                let wait = *self
+                    .wait_when_empty
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !wait {
+                    return Err(PsrpError::protocol("mock inbox empty"));
+                }
+                notified.await;
+            }
+        }
+
+        async fn signal_stop_pipeline(&mut self, pipeline_id: Uuid) -> Result<()> {
+            *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            self.stopped_pipelines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(pipeline_id);
+            Ok(())
+        }
+
+        async fn close_pipeline(&mut self, pipeline_id: Uuid) -> Result<()> {
+            self.closed_pipelines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(pipeline_id);
+            Ok(())
+        }
+
+        async fn abandon_pipeline_by_id(&mut self, pipeline_id: Uuid) {
+            let mut abandoned = self
+                .abandoned
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *abandoned = abandoned.saturating_add(1);
+            self.abandoned_pipelines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(pipeline_id);
         }
     }
 
@@ -1918,5 +2604,327 @@ mod classify_tests {
                 .0,
             Step::Again
         );
+    }
+
+    /// End-to-end concurrent WinRM test over a real loopback HTTP server and
+    /// real `WinrmClient` + `WinrmPsrpTransport<'c>` inside
+    /// `ConcurrentRunspacePool::scope` (no `'static` required):
+    ///
+    /// * Opens a `max_runspaces = 2` pool over WinRM.
+    /// * Runs `p1` and `p2` concurrently on separate WS-Man `CommandId`s.
+    /// * Holds `p2`'s server response until BOTH commands are open at once.
+    /// * Cancels `p1` (server replies `w:InvalidSelectors` to `p1`'s Receive),
+    ///   verifying `p1` returns `Err(Cancelled)` while `p2` still completes
+    ///   with its output and `scope` cleanly deletes the WinRM shell.
+    #[tokio::test]
+    async fn concurrent_winrm_two_pipelines_and_cancel_over_loopback() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+        use tokio_util::sync::CancellationToken;
+        use uuid::Uuid;
+
+        use crate::clixml::encode::{base64_decode, base64_encode};
+        use crate::clixml::{PsObject, PsValue, to_clixml};
+        use crate::concurrent::ConcurrentRunspacePool;
+        use crate::fragment::{Reassembler, encode_message};
+        use crate::message::{Destination, MessageType, PsrpMessage};
+        use crate::pipeline::{Pipeline, PipelineState};
+        use crate::runspace::{RunspacePoolBuilder, RunspacePoolState};
+
+        #[derive(Default)]
+        struct ServerState {
+            rpid: Option<Uuid>,
+            opened_sent: bool,
+            started_cmds: Vec<String>,
+            signalled_cmds: Vec<String>,
+            shell_deleted: bool,
+        }
+
+        fn extract_attr(xml: &str, attr: &str) -> Option<String> {
+            let needle = format!("{attr}=\"");
+            let start = xml.find(&needle)? + needle.len();
+            let end = xml[start..].find('"')?;
+            Some(xml[start..start + end].to_string())
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let p1_str = p1.hyphenated().to_string();
+        let p2_str = p2.hyphenated().to_string();
+
+        let state = Arc::new(Mutex::new(ServerState::default()));
+        let both_started = Arc::new(Notify::new());
+        let p1_signalled = Arc::new(Notify::new());
+        let shell_closed = Arc::new(Notify::new());
+
+        let srv_state = Arc::clone(&state);
+        let srv_both = Arc::clone(&both_started);
+        let srv_p1_sig = Arc::clone(&p1_signalled);
+        let srv_closed = Arc::clone(&shell_closed);
+        let srv_p1 = p1_str.clone();
+        let srv_p2 = p2_str.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let accept = tokio::select! {
+                    res = listener.accept() => res,
+                    () = srv_closed.notified() => break,
+                };
+                let Ok((mut sock, _)) = accept else { break };
+                let st = Arc::clone(&srv_state);
+                let both = Arc::clone(&srv_both);
+                let p1_sig = Arc::clone(&srv_p1_sig);
+                let closed = Arc::clone(&srv_closed);
+                let p1_id = srv_p1.clone();
+                let p2_id = srv_p2.clone();
+
+                tokio::spawn(async move {
+                    // Read one HTTP/1.1 request.
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let body = loop {
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        let Some(head) = req.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let cl: usize = String::from_utf8_lossy(&req[..head])
+                            .to_ascii_lowercase()
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                            .unwrap_or(0);
+                        if req.len() >= head + 4 + cl {
+                            break String::from_utf8_lossy(&req[head + 4..head + 4 + cl])
+                                .into_owned();
+                        }
+                    };
+
+                    let (status, resp_xml) = if body.contains("/transfer/Create") {
+                        // Extract RPID from <creationXml> base64 fragments.
+                        if let Some(s) = body
+                            .find("<creationXml")
+                            .and_then(|i| body[i..].find('>').map(|j| i + j + 1))
+                            && let Some(e) = body[s..].find("</creationXml>")
+                            && let Some(raw) = base64_decode(body[s..s + e].trim())
+                        {
+                            let mut reasm = Reassembler::new();
+                            if let Ok(payloads) = reasm.feed(&raw) {
+                                for p in payloads {
+                                    if let Ok(msg) = PsrpMessage::decode(&p)
+                                        && !msg.rpid.is_nil()
+                                    {
+                                        st.lock().unwrap().rpid = Some(msg.rpid);
+                                    }
+                                }
+                            }
+                        }
+                        (
+                            "200 OK",
+                            r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><s:Body><rsp:Shell><rsp:ShellId>SHELL-CONC-1</rsp:ShellId></rsp:Shell></s:Body></s:Envelope>"#.to_string(),
+                        )
+                    } else if body.contains("/shell/Command") {
+                        let cid = extract_attr(&body, "CommandId").unwrap_or_default();
+                        let notify_both = {
+                            let mut g = st.lock().unwrap();
+                            g.started_cmds.push(cid.clone());
+                            g.started_cmds.len() >= 2
+                        };
+                        if notify_both {
+                            both.notify_waiters();
+                        }
+                        (
+                            "200 OK",
+                            format!(
+                                r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><s:Body><rsp:CommandResponse><rsp:CommandId>{cid}</rsp:CommandId></rsp:CommandResponse></s:Body></s:Envelope>"#
+                            ),
+                        )
+                    } else if body.contains("/shell/Signal") {
+                        let cid = extract_attr(&body, "CommandId").unwrap_or_default();
+                        st.lock().unwrap().signalled_cmds.push(cid);
+                        p1_sig.notify_waiters();
+                        (
+                            "200 OK",
+                            r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body/></s:Envelope>"#.to_string(),
+                        )
+                    } else if body.contains("/transfer/Delete") {
+                        st.lock().unwrap().shell_deleted = true;
+                        closed.notify_waiters();
+                        (
+                            "200 OK",
+                            r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body/></s:Envelope>"#.to_string(),
+                        )
+                    } else if body.contains("/shell/Receive") {
+                        let cid = extract_attr(&body, "CommandId");
+                        match cid.as_deref() {
+                            None => {
+                                let send_opened = {
+                                    let mut g = st.lock().unwrap();
+                                    if g.opened_sent {
+                                        false
+                                    } else {
+                                        g.opened_sent = true;
+                                        true
+                                    }
+                                };
+                                if send_opened {
+                                    let opened = PsrpMessage {
+                                        destination: Destination::Client,
+                                        message_type: MessageType::RunspacePoolState,
+                                        rpid: Uuid::nil(),
+                                        pid: Uuid::nil(),
+                                        data: to_clixml(&PsValue::Object(PsObject::new().with(
+                                            "RunspaceState",
+                                            PsValue::I32(RunspacePoolState::Opened as i32),
+                                        ))),
+                                    }
+                                    .encode();
+                                    let b64 = base64_encode(&encode_message(1, &opened));
+                                    (
+                                        "200 OK",
+                                        format!(
+                                            r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><s:Body><rsp:ReceiveResponse><rsp:Stream Name="stdout">{b64}</rsp:Stream></rsp:ReceiveResponse></s:Body></s:Envelope>"#
+                                        ),
+                                    )
+                                } else {
+                                    // Hold pool Receive open until the shell closes.
+                                    closed.notified().await;
+                                    (
+                                        "500 Internal Server Error",
+                                        r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd"><s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:TimedOut</s:Value></s:Subcode></s:Code><s:Reason><s:Text xml:lang="en-US">timeout</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"#.to_string(),
+                                    )
+                                }
+                            }
+                            Some(c) if c == p1_id => {
+                                // Wait until p1 is signalled, then reply w:InvalidSelectors.
+                                let already = !st.lock().unwrap().signalled_cmds.is_empty();
+                                if !already {
+                                    p1_sig.notified().await;
+                                }
+                                (
+                                    "500 Internal Server Error",
+                                    r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd"><s:Body><s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:InvalidSelectors</s:Value></s:Subcode></s:Code><s:Reason><s:Text xml:lang="en-US">command gone</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>"#.to_string(),
+                                )
+                            }
+                            Some(c) if c == p2_id => {
+                                // Wait until BOTH commands are open concurrently!
+                                let already = st.lock().unwrap().started_cmds.len() >= 2;
+                                if !already {
+                                    both.notified().await;
+                                }
+                                let rpid = st.lock().unwrap().rpid.unwrap_or(Uuid::nil());
+                                let out_msg = PsrpMessage {
+                                    destination: Destination::Client,
+                                    message_type: MessageType::PipelineOutput,
+                                    rpid,
+                                    pid: p2,
+                                    data: "<S>winrm-p2-ok</S>".into(),
+                                }
+                                .encode();
+                                let done_msg = PsrpMessage {
+                                    destination: Destination::Client,
+                                    message_type: MessageType::PipelineState,
+                                    rpid,
+                                    pid: p2,
+                                    data: to_clixml(&PsValue::Object(PsObject::new().with(
+                                        "PipelineState",
+                                        PsValue::I32(PipelineState::Completed as i32),
+                                    ))),
+                                }
+                                .encode();
+                                let mut combined = encode_message(1, &out_msg);
+                                combined.extend_from_slice(&encode_message(2, &done_msg));
+                                let b64 = base64_encode(&combined);
+                                (
+                                    "200 OK",
+                                    format!(
+                                        r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><s:Body><rsp:ReceiveResponse><rsp:Stream Name="stdout" CommandId="{p2_id}">{b64}</rsp:Stream><rsp:CommandState CommandId="{p2_id}" State="http://schemas.microsoft.com/wbem/wsman/1/windows/shell/CommandState/Done"/></rsp:ReceiveResponse></s:Body></s:Envelope>"#
+                                    ),
+                                )
+                            }
+                            _ => (
+                                "200 OK",
+                                r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body/></s:Envelope>"#.to_string(),
+                            ),
+                        }
+                    } else {
+                        (
+                            "200 OK",
+                            r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body/></s:Envelope>"#.to_string(),
+                        )
+                    };
+
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\n\
+                         Content-Type: application/soap+xml;charset=UTF-8\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{resp_xml}",
+                        resp_xml.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        // Stack-local WinrmClient (NOT 'static!) driven through `ConcurrentRunspacePool::scope`.
+        let client = WinrmClient::new(
+            WinrmConfig {
+                port: Some(port),
+                auth_method: AuthMethod::Basic,
+                encryption: EncryptionMode::Never,
+                max_retries: 0,
+                ..WinrmConfig::http()
+            },
+            WinrmCredentials::new("user".to_string(), "password".to_string(), ""),
+        )
+        .unwrap();
+
+        let pool = RunspacePoolBuilder::new()
+            .min_runspaces(1)
+            .max_runspaces(2)
+            .open_winrm(&client, "127.0.0.1")
+            .await
+            .unwrap();
+
+        let (r1, r2) = ConcurrentRunspacePool::scope(pool, |concurrent| async move {
+            let cancel_p1 = CancellationToken::new();
+            let stopper = cancel_p1.clone();
+            let both_wait = Arc::clone(&both_started);
+            tokio::spawn(async move {
+                both_wait.notified().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                stopper.cancel();
+            });
+            tokio::join!(
+                concurrent.run_pipeline_with_cancel(
+                    Pipeline::new("Start-Sleep 60").__with_forced_pid_for_test(p1),
+                    cancel_p1,
+                ),
+                concurrent.run_pipeline(Pipeline::new("'ok'").__with_forced_pid_for_test(p2)),
+            )
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(r1, Err(PsrpError::Cancelled)), "{r1:?}");
+        assert_eq!(
+            r2.unwrap().output,
+            vec![PsValue::String("winrm-p2-ok".into())]
+        );
+        {
+            let g = state.lock().unwrap();
+            assert!(g.shell_deleted, "scope must close WinRM shell");
+            assert_eq!(g.signalled_cmds, vec![p1_str]);
+        }
+        let _ = server_task.await;
     }
 }

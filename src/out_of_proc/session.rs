@@ -117,8 +117,14 @@ pub(crate) struct OutOfProcSession<P: Pipe> {
     /// set when the next operation starts means the send was dropped with
     /// part of a PSRP fragment on the server.
     payload_in_progress: bool,
-    /// The pipeline whose `<Command>` was acknowledged and not yet closed.
-    open_command: Option<Uuid>,
+    /// Pipelines whose `<Command>` was acknowledged and not yet closed,
+    /// in opening order.
+    open_commands: Vec<Uuid>,
+    /// When `true`, multiple commands may stay open simultaneously and the
+    /// caller closes each explicitly via [`Self::close_command`]. When `false`
+    /// (sequential mode), sending on a new pipeline closes any previously open
+    /// command first.
+    concurrent: bool,
     /// Why the session is unusable, once it is.
     broken: Option<String>,
 }
@@ -138,9 +144,18 @@ impl<P: Pipe> OutOfProcSession<P> {
             awaiting: None,
             write_in_progress: false,
             payload_in_progress: false,
-            open_command: None,
+            open_commands: Vec::new(),
+            concurrent: false,
             broken: None,
         }
+    }
+
+    pub(crate) fn set_concurrent_mode(&mut self, enabled: bool) {
+        self.concurrent = enabled;
+    }
+
+    pub(crate) fn is_concurrent(&self) -> bool {
+        self.concurrent
     }
 
     /// Bound every request by `timeout` instead of [`ACK_TIMEOUT`].
@@ -170,10 +185,12 @@ impl<P: Pipe> OutOfProcSession<P> {
             // A request dropped mid-flight may have opened or closed a
             // command: read its acknowledgement before looking.
             self.settle_bounded().await?;
-            if self.open_command != Some(guid) {
-                if let Some(prev) = self.open_command {
-                    self.request(Packet::Close(prev), Packet::CloseAck(prev))
-                        .await?;
+            if !self.open_commands.contains(&guid) {
+                if !self.concurrent {
+                    while let Some(prev) = self.open_commands.last().copied() {
+                        self.request(Packet::Close(prev), Packet::CloseAck(prev))
+                            .await?;
+                    }
                 }
                 self.request(Packet::Command(guid), Packet::CommandAck(guid))
                     .await?;
@@ -223,11 +240,12 @@ impl<P: Pipe> OutOfProcSession<P> {
         None
     }
 
-    /// Stops the open pipeline with `<Signal>`. Without one, writes nothing.
+    /// Stops the most recently opened pipeline with `<Signal>`. Without one,
+    /// writes nothing.
     pub(crate) async fn signal(&mut self) -> Result<()> {
         self.ready()?;
         self.settle_bounded().await?;
-        match self.open_command {
+        match self.open_commands.last().copied() {
             Some(pid) => {
                 self.request(Packet::Signal(pid), Packet::SignalAck(pid))
                     .await
@@ -236,14 +254,40 @@ impl<P: Pipe> OutOfProcSession<P> {
         }
     }
 
-    /// Closes the open command, if any, then the session.
+    /// Stops a specific open pipeline `pid` with `<Signal>`. If `pid` is not
+    /// currently open, writes nothing.
+    pub(crate) async fn signal_command(&mut self, pid: Uuid) -> Result<()> {
+        self.ready()?;
+        self.settle_bounded().await?;
+        if !pid.is_nil() && self.open_commands.contains(&pid) {
+            self.request(Packet::Signal(pid), Packet::SignalAck(pid))
+                .await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Closes a specific open pipeline `pid` with `<Close>` and waits for its
+    /// `<CloseAck>`. If `pid` is not currently open, writes nothing.
+    pub(crate) async fn close_command(&mut self, pid: Uuid) -> Result<()> {
+        self.ready()?;
+        self.settle_bounded().await?;
+        if !pid.is_nil() && self.open_commands.contains(&pid) {
+            self.request(Packet::Close(pid), Packet::CloseAck(pid))
+                .await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Closes every open command, if any, then the session.
     ///
-    /// `pwsh` never acknowledges the session `<Close>` while a command is
+    /// `pwsh` never acknowledges the session `<Close>` while any command is
     /// open, hence the order.
     pub(crate) async fn close(&mut self) -> Result<()> {
         self.ready()?;
         self.settle_bounded().await?;
-        if let Some(pid) = self.open_command {
+        while let Some(pid) = self.open_commands.last().copied() {
             self.request(Packet::Close(pid), Packet::CloseAck(pid))
                 .await?;
         }
@@ -522,10 +566,16 @@ impl<P: Pipe> OutOfProcSession<P> {
     /// Records what the request acknowledged by `ack` changed on the server.
     fn acknowledged(&mut self, ack: &Packet) {
         match ack {
-            Packet::CommandAck(pid) => self.open_command = Some(*pid),
-            Packet::CloseAck(pid) if self.open_command == Some(*pid) => {
-                self.open_command = None;
-                self.drop_guid_state(*pid);
+            Packet::CommandAck(pid) => {
+                if !self.open_commands.contains(pid) {
+                    self.open_commands.push(*pid);
+                }
+            }
+            Packet::CloseAck(pid) => {
+                if let Some(pos) = self.open_commands.iter().position(|p| p == pid) {
+                    self.open_commands.remove(pos);
+                    self.drop_guid_state(*pid);
+                }
             }
             _ => {}
         }
@@ -1273,13 +1323,13 @@ mod tests {
         // outside; pin its contract directly.
         let (mut s, _h) = session();
         s.acknowledged(&Packet::CommandAck(P1));
-        assert_eq!(s.open_command, Some(P1));
+        assert_eq!(s.open_commands, vec![P1]);
         s.acknowledged(&Packet::CloseAck(P2));
-        assert_eq!(s.open_command, Some(P1));
+        assert_eq!(s.open_commands, vec![P1]);
         s.acknowledged(&Packet::CloseAck(Uuid::nil()));
-        assert_eq!(s.open_command, Some(P1));
+        assert_eq!(s.open_commands, vec![P1]);
         s.acknowledged(&Packet::CloseAck(P1));
-        assert_eq!(s.open_command, None);
+        assert_eq!(s.open_commands, Vec::<Uuid>::new());
     }
 
     #[tokio::test]
@@ -1422,6 +1472,60 @@ mod tests {
         assert!(!s.partial_fragments.contains_key(&P1));
         assert!(!s.object_ids.contains_key(&(P1, 9)));
         assert_eq!(s.inbound_bytes, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_mode_keeps_multiple_commands_open_signals_and_closes_individually()
+    -> Result<()> {
+        let (mut s, h) = session();
+        s.set_concurrent_mode(true);
+        h.set_pipelines_run_forever(true);
+
+        s.send(P1, b"p1").await?;
+        s.send(P2, b"p2").await?;
+        assert_eq!(s.open_commands, vec![P1, P2]);
+        assert!(h.open_pipelines().contains(&P1));
+        assert!(h.open_pipelines().contains(&P2));
+
+        // Signal only P1 and close only P1: P2 stays open on the server.
+        s.signal_command(P1).await?;
+        s.close_command(P1).await?;
+        assert_eq!(s.open_commands, vec![P2]);
+        assert!(!h.open_pipelines().contains(&P1));
+        assert!(h.open_pipelines().contains(&P2));
+
+        // Re-closing an already-closed command is a no-op.
+        s.close_command(P1).await?;
+        s.signal_command(P1).await?;
+
+        s.close_command(P2).await?;
+        assert_eq!(s.open_commands, Vec::<Uuid>::new());
+        s.close().await?;
+        assert!(h.violations().is_empty(), "{:?}", h.violations());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_session_closes_all_open_concurrent_commands_before_pool_close() -> Result<()> {
+        let (mut s, h) = session();
+        s.set_concurrent_mode(true);
+        s.send(P1, b"a").await?;
+        s.send(P2, b"b").await?;
+        assert_eq!(s.open_commands, vec![P1, P2]);
+
+        s.close().await?;
+        assert_eq!(s.open_commands, Vec::<Uuid>::new());
+        let written = h.written();
+        assert_eq!(
+            written[written.len() - 3..],
+            [
+                line(&Packet::Close(P2)),
+                line(&Packet::Close(P1)),
+                line(&Packet::Close(Uuid::nil())),
+            ]
+        );
+        assert!(h.violations().is_empty(), "{:?}", h.violations());
         Ok(())
     }
 }

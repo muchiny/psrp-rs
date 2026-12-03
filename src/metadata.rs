@@ -292,7 +292,10 @@ fn pipeline_state_from_i32(v: i32) -> PipelineState {
     }
 }
 
-fn build_get_command_metadata_body(patterns: &[&str], command_type: CommandType) -> String {
+pub(crate) fn build_get_command_metadata_body(
+    patterns: &[&str],
+    command_type: CommandType,
+) -> String {
     let names = PsValue::List(
         patterns
             .iter()

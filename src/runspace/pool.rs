@@ -13,7 +13,7 @@ use crate::error::{PsrpError, Result};
 use crate::fragment::{DEFAULT_MAX_MESSAGE_SIZE, Reassembler, encode_message};
 use crate::host::{HostInfo, HostMethodId, NoInteractionHost, PsHost, dispatch_host_call};
 use crate::message::{Destination, MessageType, PsrpMessage};
-use crate::transport::PsrpTransport;
+use crate::transport::{PsrpTransport, RecvChunk};
 
 use super::state::{Action, RunspacePoolState, RunspacePoolStateMachine};
 
@@ -299,6 +299,7 @@ impl RunspacePoolBuilder {
             limits,
             pool_key_exchanges: 0,
             transport_failing: false,
+            concurrent_mode: false,
         };
         let actions = pool.machine.open();
         pool.finish_open(actions).await
@@ -339,6 +340,7 @@ impl RunspacePoolBuilder {
             limits,
             pool_key_exchanges: 0,
             transport_failing: false,
+            concurrent_mode: false,
         };
         pool.finish_open(Vec::new()).await
     }
@@ -376,6 +378,10 @@ pub struct RunspacePool<T: PsrpTransport> {
     /// The last call made on the transport failed, see
     /// [`Self::transport_failing`].
     transport_failing: bool,
+    /// When `true` (driven by [`crate::ConcurrentRunspacePool`]), multiple
+    /// pipelines run simultaneously so starting one never clears the pool's
+    /// shell reassembler.
+    concurrent_mode: bool,
 }
 
 /// A host-call answer waiting for the session key.
@@ -611,7 +617,7 @@ impl<T: PsrpTransport> RunspacePool<T> {
     /// The budget of a message the pool reads for itself (a pool state, a
     /// host call, a session key). Each is decoded and dropped, so each gets
     /// a whole one: `max_pipeline_size`, like a pipeline.
-    fn control_budget(&self) -> DecodeBudget {
+    pub(crate) fn control_budget(&self) -> DecodeBudget {
         DecodeBudget::new(self.limits.max_pipeline_size())
     }
 
@@ -1063,6 +1069,21 @@ impl<T: PsrpTransport> RunspacePool<T> {
     }
 
     async fn handle_host_call(&mut self, msg: &PsrpMessage) -> Result<()> {
+        let (ci, mi_raw, mi, mp) = self.parse_host_call(msg)?;
+        let result = dispatch_host_call(self.host.as_ref(), mi, &mp).await;
+        let response_type = match msg.message_type {
+            MessageType::RunspacePoolHostCall => MessageType::RunspacePoolHostResponse,
+            _ => MessageType::PipelineHostResponse,
+        };
+        self.complete_host_call_result(response_type, msg.pid, ci, mi_raw, result)
+            .await
+    }
+
+    /// Synchronously parse a `*HostCall` message body under `control_budget`.
+    pub(crate) fn parse_host_call(
+        &self,
+        msg: &PsrpMessage,
+    ) -> Result<(i64, i64, HostMethodId, Vec<PsValue>)> {
         // PSRP host call body: an Obj with MS containing ci (call id, I64),
         // mi (method id, I32/I64 depending on server), mp (method params list).
         let parsed = parse_clixml_transient(&msg.data, &self.control_budget())?;
@@ -1099,31 +1120,31 @@ impl<T: PsrpTransport> RunspacePool<T> {
             },
             _ => Vec::new(),
         };
+        Ok((ci, mi_raw, mi, mp))
+    }
 
-        let result = dispatch_host_call(self.host.as_ref(), mi, &mp).await;
-
+    /// Encode and send (or encrypt-and-defer) the outcome of a dispatched host
+    /// call, preserving all `SecureString` wiping and ErrorRecord invariants.
+    pub(crate) async fn complete_host_call_result(
+        &mut self,
+        response_type: MessageType,
+        pid: Uuid,
+        ci: i64,
+        mi_raw: i64,
+        result: Result<Option<PsValue>>,
+    ) -> Result<()> {
         // Void methods return Ok(None) — nothing to send back.
         let response_value = match result {
             Ok(None) => return Ok(()),
             Ok(Some(v)) => v,
             Err(e) => {
-                // Non-void errored — send an ExceptionRecord response so
+                // Non-void errored — send an ErrorRecord response so
                 // the server doesn't hang waiting for a reply.
                 let body = build_host_response_error_body(ci, mi_raw, &e.to_string());
-                let response_type = match msg.message_type {
-                    MessageType::RunspacePoolHostCall => MessageType::RunspacePoolHostResponse,
-                    _ => MessageType::PipelineHostResponse,
-                };
-                return self
-                    .send_pipeline_message(response_type, msg.pid, body)
-                    .await;
+                return self.send_pipeline_message(response_type, pid, body).await;
             }
         };
 
-        let response_type = match msg.message_type {
-            MessageType::RunspacePoolHostCall => MessageType::RunspacePoolHostResponse,
-            _ => MessageType::PipelineHostResponse,
-        };
         // A `SecureString` crosses the wire encrypted with the session key
         // (MS-PSRP 2.2.5.1.24), never as the plaintext the host returned: with
         // no key yet the exchange is started and the answer parked until
@@ -1149,16 +1170,14 @@ impl<T: PsrpTransport> RunspacePool<T> {
                         mi_raw,
                         "too many answers are waiting for the session key",
                     );
-                    return self
-                        .send_pipeline_message(response_type, msg.pid, body)
-                        .await;
+                    return self.send_pipeline_message(response_type, pid, body).await;
                 }
                 // Parked before the exchange is started: if that fails,
                 // or this call is dropped while it waits, the answer is
                 // dropped with it and `Drop` wipes its plaintext.
                 let waiting = DeferredHostResponse {
                     response_type,
-                    pid: msg.pid,
+                    pid,
                     ci,
                     mi: mi_raw,
                     value,
@@ -1169,8 +1188,95 @@ impl<T: PsrpTransport> RunspacePool<T> {
             }
         }
         let body = build_host_response_body(ci, mi_raw, &value);
-        self.send_pipeline_message(response_type, msg.pid, body)
-            .await
+        self.send_pipeline_message(response_type, pid, body).await
+    }
+
+    pub(crate) fn enable_concurrent_mode(&mut self) {
+        self.concurrent_mode = true;
+        self.transport.set_concurrent_mode(true);
+    }
+
+    pub(crate) fn host_arc(&self) -> Arc<dyn PsHost> {
+        Arc::clone(&self.host)
+    }
+
+    pub(crate) fn take_pending_messages(&mut self) -> Vec<PsrpMessage> {
+        let mut msgs = std::mem::take(&mut self.pending_messages);
+        // `pending_messages` is stored reversed (pop() = FIFO); return in FIFO order.
+        msgs.reverse();
+        msgs
+    }
+
+    pub(crate) fn on_pool_message(&mut self, msg: &PsrpMessage) -> Result<()> {
+        let budget = self.control_budget();
+        self.machine.on_message_within(msg, &budget)
+    }
+
+    pub(crate) fn feed_pool_reassembler(&mut self, bytes: &[u8]) -> Result<Vec<PsrpMessage>> {
+        let completed = self.reassembler.feed(bytes)?;
+        let mut decoded = Vec::with_capacity(completed.len());
+        for payload in completed {
+            decoded.push(PsrpMessage::decode(&payload)?);
+        }
+        Ok(decoded)
+    }
+
+    pub(crate) fn pipeline_has_its_own_stream(&self) -> bool {
+        self.transport.pipeline_has_its_own_stream()
+    }
+
+    pub(crate) async fn recv_next_transport_chunk(&mut self) -> Result<RecvChunk> {
+        let res = self.transport.recv_next_chunk().await;
+        self.observe(res)
+    }
+
+    pub(crate) async fn signal_transport_stop_pipeline(&mut self, pid: Uuid) -> Result<()> {
+        let stopped = self.transport.signal_stop_pipeline(pid).await;
+        self.observe(stopped)
+    }
+
+    pub(crate) async fn close_transport_pipeline(&mut self, pid: Uuid) -> Result<()> {
+        let closed = self.transport.close_pipeline(pid).await;
+        self.observe(closed)
+    }
+
+    pub(crate) async fn abandon_transport_pipeline_by_id(&mut self, pid: Uuid) {
+        self.transport.abandon_pipeline_by_id(pid).await;
+    }
+
+    pub(crate) async fn flush_deferred_host_responses_if_ready(&mut self) -> Result<()> {
+        if (!self.deferred_host_responses.is_empty() && self.session_key.is_some())
+            || !self.deferred_encrypted_responses.is_empty()
+        {
+            self.flush_deferred_host_responses().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn accept_encrypted_session_key_message(
+        &mut self,
+        msg: &PsrpMessage,
+    ) -> Result<()> {
+        self.accept_encrypted_session_key(msg).await
+    }
+
+    pub(crate) async fn handle_public_key_request(&mut self) -> Result<()> {
+        self.start_exchange_unless_pending().await
+    }
+
+    /// Start a client-initiated session-key exchange if no key is held and no
+    /// exchange is already in flight. Returns `Ok(true)` if a key is already
+    /// available, or `Ok(false)` once the `PublicKey` message is in flight.
+    pub(crate) async fn start_session_key_exchange_if_needed(&mut self) -> Result<bool> {
+        self.ensure_state(RunspacePoolState::Opened)?;
+        if self.session_key.is_some() {
+            return Ok(true);
+        }
+        if self.pending_client_key.is_none() {
+            let client_key = generate_client_key().await?;
+            self.start_exchange(client_key).await?;
+        }
+        Ok(false)
     }
 
     pub(crate) fn allocate_object_id(&mut self) -> Result<u64> {
@@ -1222,7 +1328,10 @@ impl<T: PsrpTransport> RunspacePool<T> {
             // (a message cut short when its pipeline was abandoned, the rest
             // of a fragment refused for its size): none of it continues
             // here, and kept, it would swallow or corrupt what follows.
-            if started.is_ok() && self.transport.pipeline_has_its_own_stream() {
+            if started.is_ok()
+                && self.transport.pipeline_has_its_own_stream()
+                && !self.concurrent_mode
+            {
                 self.reassembler.clear();
             }
             started
@@ -1348,6 +1457,7 @@ impl DisconnectedPool {
             limits: self.limits,
             pool_key_exchanges: 0,
             transport_failing: false,
+            concurrent_mode: false,
         };
         Ok(pool)
     }
@@ -1409,7 +1519,7 @@ fn encrypt_secure_strings(value: &PsValue, key: &crate::crypto::SessionKey) -> P
 /// Overwrite every `SecureString` held in `value` with zeroes (the string is
 /// left empty). For the plaintexts a [`PsHost`] returns, once they have been
 /// encrypted or given up.
-fn wipe_secure_strings(value: &mut PsValue) {
+pub(crate) fn wipe_secure_strings(value: &mut PsValue) {
     match value {
         PsValue::SecureString(secret) => secret.zeroize(),
         PsValue::List(items) => items.iter_mut().for_each(wipe_secure_strings),

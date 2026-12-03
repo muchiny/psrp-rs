@@ -455,6 +455,17 @@ impl Pipeline {
         handle.drain_to_result(cancel).await
     }
 
+    pub(crate) fn prepare_start(&self, host_info: &HostInfo) -> Result<(Uuid, String, bool)> {
+        if self.commands.is_empty() {
+            return Err(PsrpError::protocol("pipeline is empty"));
+        }
+        Ok((
+            self.allocate_pid(),
+            self.create_pipeline_xml(host_info),
+            self.no_input,
+        ))
+    }
+
     fn create_pipeline_xml(&self, host_info: &HostInfo) -> String {
         use crate::clixml::encode::{
             PipelineArgSpec, PipelineCommandSpec, build_create_pipeline_xml,
@@ -839,7 +850,7 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
     }
 }
 
-enum DecodedMessage {
+pub(crate) enum DecodedMessage {
     Events(Vec<PipelineEvent>),
     State(PipelineState),
     Ignored,
@@ -852,7 +863,7 @@ enum DecodedMessage {
 /// values are validated with [`parse_clixml_transient`] so malformed XML or an
 /// oversized individual message still aborts the drain, without charging the
 /// pipeline's cumulative budget (which may already be nearly full).
-fn decode_pipeline_message(
+pub(crate) fn decode_pipeline_message(
     msg: &PsrpMessage,
     budget: &mut DecodeBudget,
     discard: bool,
@@ -884,7 +895,7 @@ fn decode_pipeline_message(
 }
 
 /// File a single [`PipelineEvent`] into the matching stream of `result`.
-fn file_event(event: PipelineEvent, result: &mut PipelineResult) {
+pub(crate) fn file_event(event: PipelineEvent, result: &mut PipelineResult) {
     match event {
         PipelineEvent::Output(v) => result.output.push(v),
         PipelineEvent::Error(v) => result.errors.push(v),
@@ -946,7 +957,7 @@ pub(crate) async fn stop_abandoned_pipeline<T: PsrpTransport>(
 /// The output of a pipeline that ran to its end. `Disconnected` is terminal
 /// but is not that: a caller that gets the output alone cannot tell that it
 /// stops short, so it gets an error instead.
-fn completed_output(result: PipelineResult) -> Result<Vec<PsValue>> {
+pub(crate) fn completed_output(result: PipelineResult) -> Result<Vec<PsValue>> {
     if result.state == PipelineState::Disconnected {
         return Err(PsrpError::BadState {
             expected: format!("{:?}", PipelineState::Completed),
@@ -983,7 +994,7 @@ pub(crate) fn failure_message(
     failure_message_from_parts(state_data, parts, more, budget)
 }
 
-fn failure_message_from_parts(
+pub(crate) fn failure_message_from_parts(
     state_data: &str,
     mut parts: Vec<String>,
     more: usize,
@@ -1002,7 +1013,7 @@ fn failure_message_from_parts(
 }
 
 /// How many errors of the error stream a failure message quotes.
-const MAX_DESCRIBED_ERRORS: usize = 8;
+pub(crate) const MAX_DESCRIBED_ERRORS: usize = 8;
 
 /// One line for each of the first [`MAX_DESCRIBED_ERRORS`] errors, joined
 /// with `; `: the exception message of an `ErrorRecord`, else the text of
@@ -1037,7 +1048,7 @@ fn describe_parts(errors: &[PsValue]) -> (Vec<String>, usize) {
 
 /// What to say of one error of the error stream: its exception message,
 /// else the identifier of the error, else the value itself.
-fn error_text(v: &PsValue) -> String {
+pub(crate) fn error_text(v: &PsValue) -> String {
     if let PsValue::String(s) = v {
         return s.clone();
     }
