@@ -356,6 +356,29 @@ const WRITE2: i64 = 14;
 /// `PromptForCredential1`, then the credential types and options.
 const PROMPT_FOR_CREDENTIAL2: i64 = 25;
 
+fn unwrap_list(value: &PsValue) -> Option<&[PsValue]> {
+    match value {
+        PsValue::List(list) => Some(list.as_slice()),
+        PsValue::Object(obj) => match obj.get("_value") {
+            Some(PsValue::List(list)) => Some(list.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn field_description_name(value: &PsValue) -> Option<String> {
+    if let PsValue::Object(obj) = value {
+        for key in ["name", "Name", "label", "Label"] {
+            if let Some(s) = obj.get(key).and_then(PsValue::as_str) {
+                return Some(s.to_string());
+            }
+        }
+        return None;
+    }
+    value.as_str().map(str::to_string)
+}
+
 /// Dispatch a host method call to a [`PsHost`] implementation.
 ///
 /// `mi` is the method id extracted from the PSRP `*HostCall` message,
@@ -405,17 +428,19 @@ pub async fn dispatch_host_call(
         HostMethodId::PromptForChoice => {
             let caption = mp.first().and_then(PsValue::as_str).unwrap_or_default();
             let message = mp.get(1).and_then(PsValue::as_str).unwrap_or_default();
-            let choices: Vec<(String, String)> = match mp.get(2) {
-                Some(PsValue::List(list)) => list
+            let choices: Vec<(String, String)> = match mp.get(2).and_then(unwrap_list) {
+                Some(list) => list
                     .iter()
                     .filter_map(|v| {
                         v.properties().map(|p| {
                             (
                                 p.get("Label")
+                                    .or_else(|| p.get("label"))
                                     .and_then(PsValue::as_str)
                                     .unwrap_or("")
                                     .to_string(),
                                 p.get("HelpMessage")
+                                    .or_else(|| p.get("helpMessage"))
                                     .and_then(PsValue::as_str)
                                     .unwrap_or("")
                                     .to_string(),
@@ -423,7 +448,7 @@ pub async fn dispatch_host_call(
                         })
                     })
                     .collect(),
-                _ => Vec::new(),
+                None => Vec::new(),
             };
             let default = mp.get(3).and_then(PsValue::as_i32).unwrap_or(0);
             let choice = host
@@ -434,16 +459,21 @@ pub async fn dispatch_host_call(
         HostMethodId::Prompt => {
             let caption = mp.first().and_then(PsValue::as_str).unwrap_or_default();
             let message = mp.get(1).and_then(PsValue::as_str).unwrap_or_default();
-            // The `fields` argument in PSRP is a list of FieldDescription objects.
-            let fields: Vec<String> = match mp.get(2) {
-                Some(PsValue::List(list)) => list
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect(),
-                _ => Vec::new(),
+            // The `fields` argument in PSRP is a list of FieldDescription objects
+            // (typically wrapped in `<Obj><LST>…</LST></Obj>` on the wire).
+            let fields: Vec<String> = match mp.get(2).and_then(unwrap_list) {
+                Some(list) => list.iter().filter_map(field_description_name).collect(),
+                None => Vec::new(),
             };
             let out = host.prompt(caption, message, &fields).await?;
-            Ok(Some(PsValue::List(out)))
+            // MS-PSRP §2.2.3.17: `Prompt` returns `Dictionary<string, PSObject>`
+            // keyed by field name.
+            let entries: Vec<(PsValue, PsValue)> = fields
+                .into_iter()
+                .zip(out)
+                .map(|(name, val)| (PsValue::String(name), val))
+                .collect();
+            Ok(Some(PsValue::Dict(entries)))
         }
         HostMethodId::PromptForCredential | HostMethodId::Other(PROMPT_FOR_CREDENTIAL2) => {
             let caption = mp.first().and_then(PsValue::as_str).unwrap_or_default();
@@ -898,10 +928,13 @@ mod tests {
         .await
         .unwrap();
         match out {
-            Some(PsValue::List(items)) => {
-                assert_eq!(items, vec![PsValue::String("ok".into())]);
+            Some(PsValue::Dict(entries)) => {
+                assert_eq!(
+                    entries,
+                    vec![(PsValue::String("f1".into()), PsValue::String("ok".into()))]
+                );
             }
-            _ => panic!("expected list"),
+            other => panic!("expected dict, got {other:?}"),
         }
     }
 
@@ -1050,7 +1083,103 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out, Some(PsValue::List(vec![])));
+        assert_eq!(out, Some(PsValue::Dict(vec![])));
+    }
+
+    #[tokio::test]
+    async fn dispatch_prompt_for_choice_from_real_clixml() {
+        use async_trait::async_trait;
+        struct Chooser;
+        #[async_trait]
+        impl PsHost for Chooser {
+            async fn prompt_for_choice(
+                &self,
+                caption: &str,
+                message: &str,
+                choices: &[(String, String)],
+                default: i32,
+            ) -> Result<i32> {
+                assert_eq!(caption, "Confirm");
+                assert_eq!(message, "Proceed?");
+                assert_eq!(
+                    choices,
+                    &[
+                        ("&Yes".to_string(), "Continue".to_string()),
+                        ("&No".to_string(), "Abort".to_string()),
+                    ]
+                );
+                assert_eq!(default, 0);
+                Ok(0)
+            }
+        }
+
+        let xml = concat!(
+            r#"<Obj RefId="0"><LST>"#,
+            "<S>Confirm</S><S>Proceed?</S>",
+            r#"<Obj RefId="1"><LST>"#,
+            r#"<Obj RefId="2"><MS><S N="label">&amp;Yes</S><S N="helpMessage">Continue</S></MS></Obj>"#,
+            r#"<Obj RefId="3"><MS><S N="Label">&amp;No</S><S N="HelpMessage">Abort</S></MS></Obj>"#,
+            "</LST></Obj>",
+            "<I32>0</I32>",
+            "</LST></Obj>",
+        );
+        let parsed = crate::clixml::parse_clixml(xml).unwrap();
+        let mp = unwrap_list(&parsed[0]).unwrap();
+        let out = dispatch_host_call(&Chooser, HostMethodId::PromptForChoice, mp)
+            .await
+            .unwrap();
+        assert_eq!(out, Some(PsValue::I32(0)));
+    }
+
+    #[tokio::test]
+    async fn dispatch_prompt_from_real_clixml_field_descriptions() {
+        use async_trait::async_trait;
+        struct Prompter;
+        #[async_trait]
+        impl PsHost for Prompter {
+            async fn prompt(
+                &self,
+                caption: &str,
+                message: &str,
+                fields: &[String],
+            ) -> Result<Vec<PsValue>> {
+                assert_eq!(caption, "Inputs");
+                assert_eq!(message, "Fill in");
+                assert_eq!(fields, &["User".to_string(), "Region".to_string()]);
+                Ok(vec![
+                    PsValue::String("alice".into()),
+                    PsValue::String("eu-west".into()),
+                ])
+            }
+        }
+
+        let xml = concat!(
+            r#"<Obj RefId="0"><LST>"#,
+            "<S>Inputs</S><S>Fill in</S>",
+            r#"<Obj RefId="1"><LST>"#,
+            r#"<Obj RefId="2"><MS><S N="name">User</S><S N="label">Username</S></MS></Obj>"#,
+            r#"<Obj RefId="3"><MS><S N="Label">Region</S></MS></Obj>"#,
+            "</LST></Obj>",
+            "</LST></Obj>",
+        );
+        let parsed = crate::clixml::parse_clixml(xml).unwrap();
+        let mp = unwrap_list(&parsed[0]).unwrap();
+        let out = dispatch_host_call(&Prompter, HostMethodId::Prompt, mp)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            Some(PsValue::Dict(vec![
+                (
+                    PsValue::String("User".into()),
+                    PsValue::String("alice".into())
+                ),
+                (
+                    PsValue::String("Region".into()),
+                    PsValue::String("eu-west".into())
+                ),
+            ]))
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use tracing::{debug, warn};
 use winrm_rs::{RESOURCE_URI_PSRP, ReceiveOutput, Shell, SoapError, WinrmClient, WinrmError};
 
-use crate::error::{PsrpError, Result};
+use crate::error::{MAX_SERVER_MESSAGE_CHARS, PsrpError, Result, escape_remote_text};
 
 /// Abstract transport used by the runspace pool and pipeline.
 ///
@@ -40,9 +40,10 @@ pub trait PsrpTransport: Send {
     async fn send_fragment(&self, bytes: &[u8]) -> Result<()>;
 
     /// Send the fragments of a message addressed to pipeline `pipeline_id`
-    /// (`Uuid::nil()` addresses the pool). Transports that multiplex by
-    /// pipeline (PowerShell's out-of-process protocol) override it; the
-    /// default forwards to `send_fragment`, which keeps WinRM unchanged.
+    /// (`Uuid::nil()` addresses the pool). Transports that address pipelines
+    /// separately from the pool (WinRM `CommandId` and PowerShell's
+    /// out-of-process `PSGuid`) override it; the default forwards to
+    /// `send_fragment`.
     ///
     /// Takes `&mut self`, like [`PsrpTransport::execute_pipeline`]: with
     /// `&self`, `#[async_trait]` would require `Self: Sync` on a default
@@ -266,6 +267,94 @@ fn still_stopping(err: &PsrpError) -> bool {
     )
 }
 
+/// Pure stream-routing and poll-accounting state of [`WinrmPsrpTransport`].
+///
+/// Tracks the active pipeline command separately from the pool's `shell_id`
+/// so pool-level sends (`send_fragment`) always target the shell, pipeline
+/// sends (`send_pipeline_fragment`) target the active command, and once a
+/// command finishes (`CommandState/Done` or `Stopped`) the transport returns
+/// cleanly to the shell stream.
+#[derive(Debug, Default)]
+struct WinrmStreamState {
+    /// CommandId of the active pipeline command, or `None` when operating on
+    /// the runspace pool shell itself (`shell_id`).
+    active_command: Option<String>,
+    /// The current stream has ended (`CommandState/Done` or `Stopped`).
+    done: bool,
+    /// Consecutive client-side `WinrmError::Timeout`s on the current stream.
+    /// Kept across calls so a `recv_chunk` dropped by `select!` does not reset
+    /// the streak.
+    timeouts: TimeoutStreak,
+    /// Paces quick empty polls (see [`PollPacer`]).
+    pacer: PollPacer,
+}
+
+impl WinrmStreamState {
+    /// Target id for `send_pipeline_fragment`: the shell for `Uuid::nil()`,
+    /// otherwise the active pipeline command.
+    fn pipeline_target<'a>(
+        &'a self,
+        shell_id: &'a str,
+        pipeline_id: uuid::Uuid,
+    ) -> Result<&'a str> {
+        if pipeline_id.is_nil() {
+            Ok(shell_id)
+        } else {
+            self.active_command
+                .as_deref()
+                .ok_or_else(|| PsrpError::protocol("no active pipeline command"))
+        }
+    }
+
+    /// Target id for `recv_chunk`: the active command if one is running, else
+    /// the shell itself.
+    fn recv_target<'a>(&'a self, shell_id: &'a str) -> &'a str {
+        self.active_command.as_deref().unwrap_or(shell_id)
+    }
+
+    fn command_started(&mut self, command_id: String) {
+        self.active_command = Some(command_id);
+        self.done = false;
+        self.timeouts.reset();
+        // The pace is earned by the answers of one command: the first
+        // Receive of this one waits for nothing.
+        self.pacer = PollPacer::default();
+    }
+
+    fn clear_active_command(&mut self) {
+        self.active_command = None;
+        self.done = false;
+        self.timeouts.reset();
+        self.pacer = PollPacer::default();
+    }
+
+    /// Advance one Receive response, returning to the shell stream once the
+    /// active command has ended (`CommandState/Done` or `Stopped`).
+    fn on_receive(
+        &mut self,
+        polled: std::result::Result<ReceiveOutput, WinrmError>,
+        stop_signalled: bool,
+        elapsed: Duration,
+    ) -> Result<(Step, Option<Duration>)> {
+        let step = match receive_step(polled, stop_signalled, &mut self.timeouts, &mut self.done) {
+            Ok(step) => step,
+            Err(e) => {
+                if self.done && self.active_command.is_some() {
+                    self.clear_active_command();
+                }
+                return Err(e);
+            }
+        };
+        let progressed = matches!(&step, Step::Deliver(bytes) if !bytes.is_empty());
+        let delay = self.pacer.delay_after(elapsed, progressed);
+        if matches!(step, Step::Deliver(_)) && self.done && self.active_command.is_some() {
+            self.clear_active_command();
+            return Ok((step, None));
+        }
+        Ok((step, delay))
+    }
+}
+
 /// Transport backed by a live `winrm_rs::Shell`.
 ///
 /// `recv_chunk` retries an empty long poll without limit, and a
@@ -275,41 +364,35 @@ fn still_stopping(err: &PsrpError) -> bool {
 /// with nothing is polled at most once a second, not as fast as it answers.
 pub struct WinrmPsrpTransport<'c> {
     shell: Option<Arc<Shell<'c>>>,
-    /// The Receive in flight for `command_id`, if a `recv_chunk` was dropped.
+    /// The Receive in flight for the current stream, if a `recv_chunk` was
+    /// dropped.
     receive: Parked<'c, std::result::Result<ReceiveOutput, WinrmError>>,
-    /// The stop signal sent for `command_id` and not answered yet (see
+    /// The stop signal sent for `active_command` and not answered yet (see
     /// [`STOP_SIGNAL_GRACE`]): `recv_chunk` drives it along with its Receives.
     stop: Parked<'c, std::result::Result<(), WinrmError>>,
-    command_id: String,
-    /// A stop signal was sent for `command_id` (accepted, or still in
+    /// A stop signal was sent for `active_command` (accepted, or still in
     /// flight in `stop`). The server then deletes the command, and answers
     /// the Receive in flight with `InvalidSelectors` instead of a final
     /// `PipelineState`: that fault means "stopped".
     stop_signalled: std::sync::atomic::AtomicBool,
-    /// `command_id` has ended: the server said so (`CommandState/Done`), or
-    /// the command was gone after a stop. Starts over with each command.
-    done: bool,
-    /// The end of `command_id` was waited for once after its stop (see
+    /// The end of `active_command` was waited for once after its stop (see
     /// [`finish_stopped_command`](Self::finish_stopped_command)): it is not
     /// waited for again.
     end_awaited: bool,
-    /// True after a pipeline command has been started via Execute.
-    /// Before this, Receive/Send use the PSRP-no-commandid path.
-    has_command: bool,
-    /// The empty polls answered at once so far, and when the next Receive
-    /// may be sent (see [`PollPacer`]). Both outlive a `recv_chunk`: a wait
-    /// dropped by `select!` is finished by the next call, and the pool calls
-    /// again after an empty chunk.
-    pacer: PollPacer,
+    /// Stream routing (`active_command` vs shell), `done`, `TimeoutStreak` and
+    /// `PollPacer`. Kept on `self` so a `recv_chunk` dropped by `select!`
+    /// preserves its timeout streak and poll pace.
+    stream: WinrmStreamState,
+    /// When the next Receive may be sent after quick empty polls.
     resume_at: Option<tokio::time::Instant>,
 }
 
 impl std::fmt::Debug for WinrmPsrpTransport<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WinrmPsrpTransport")
-            .field("command_id", &self.command_id)
+            .field("active_command", &self.stream.active_command)
             .field("has_shell", &self.shell.is_some())
-            .field("done", &self.done)
+            .field("done", &self.stream.done)
             .finish()
     }
 }
@@ -338,20 +421,19 @@ impl<'c> WinrmPsrpTransport<'c> {
             .open_psrp_shell(host, &creation_b64, RESOURCE_URI_PSRP)
             .await?;
         // PSRP shells do NOT use Execute Command — the shell IS the PS
-        // process. Receive/Send operate directly on the shell, using
-        // the shell_id as the "command_id" in the WS-Man envelope.
-        let command_id = shell.shell_id().to_string();
-        debug!(command_id, "PSRP transport started (no command yet)");
+        // process. Pool-level Receive/Send operate directly on the shell,
+        // using `shell.shell_id()` as the target in the WS-Man envelope.
+        debug!(
+            shell_id = shell.shell_id(),
+            "PSRP transport started (no command yet)"
+        );
         Ok(Self {
             shell: Some(Arc::new(shell)),
             receive: Parked::new(),
             stop: Parked::new(),
             stop_signalled: std::sync::atomic::AtomicBool::new(false),
-            command_id,
-            done: false,
             end_awaited: false,
-            has_command: false,
-            pacer: PollPacer::default(),
+            stream: WinrmStreamState::default(),
             resume_at: None,
         })
     }
@@ -362,26 +444,22 @@ impl<'c> WinrmPsrpTransport<'c> {
         let shell = client
             .reconnect_shell(host, shell_id, RESOURCE_URI_PSRP)
             .await?;
-        let command_id = shell.shell_id().to_string();
-        debug!(command_id, "PSRP transport reconnected");
+        debug!(shell_id = shell.shell_id(), "PSRP transport reconnected");
         Ok(Self {
             shell: Some(Arc::new(shell)),
             receive: Parked::new(),
             stop: Parked::new(),
             stop_signalled: std::sync::atomic::AtomicBool::new(false),
-            command_id,
-            done: false,
             end_awaited: false,
-            has_command: false,
-            pacer: PollPacer::default(),
+            stream: WinrmStreamState::default(),
             resume_at: None,
         })
     }
 
     /// Execute an empty command inside the PSRP shell to obtain a
-    /// `command_id` for Send/Receive. Called by the pool after the
-    /// opening handshake completes. After this, `send_fragment` and
-    /// `recv_chunk` include `CommandId` in their SOAP envelopes.
+    /// `command_id` for pipeline Send/Receive. After this,
+    /// `send_pipeline_fragment` and `recv_chunk` target that `CommandId`
+    /// while `send_fragment` still targets the shell.
     pub async fn start_pipeline_command(&mut self) -> Result<()> {
         self.finish_stopped_command().await;
         let shell = self.shell()?;
@@ -394,17 +472,24 @@ impl<'c> WinrmPsrpTransport<'c> {
     /// `command_id` is the command read from now on: what was in flight
     /// for the one before (a Receive, a stop signal) is given up.
     fn command_started(&mut self, command_id: String) {
+        self.finish_command_cleanup();
+        self.stream.command_started(command_id);
+    }
+
+    /// Clear `active_command` and return to the pool-level shell stream.
+    fn clear_active_command(&mut self) {
+        self.finish_command_cleanup();
+        self.stream.clear_active_command();
+    }
+
+    /// Discard in-flight Receive/stop state belonging to a finished or
+    /// replaced command.
+    fn finish_command_cleanup(&mut self) {
         self.receive.discard();
         self.stop.discard();
         self.stop_signalled
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        self.command_id = command_id;
-        self.has_command = true;
-        self.done = false;
         self.end_awaited = false;
-        // The pace is earned by the answers of one command: the first
-        // Receive of this one waits for nothing.
-        self.pacer = PollPacer::default();
         self.resume_at = None;
     }
 
@@ -429,8 +514,8 @@ impl<'c> WinrmPsrpTransport<'c> {
     ///
     /// [`abandon_pipeline`]: PsrpTransport::abandon_pipeline
     async fn finish_stopped_command(&mut self) {
-        let stopping = self.has_command
-            && !self.done
+        let stopping = self.stream.active_command.is_some()
+            && !self.stream.done
             && !self.end_awaited
             && self
                 .stop_signalled
@@ -438,7 +523,7 @@ impl<'c> WinrmPsrpTransport<'c> {
         if stopping {
             self.end_awaited = true;
             let drain = async {
-                while !self.done {
+                while self.stream.active_command.is_some() && !self.stream.done {
                     match self.recv_chunk().await {
                         Ok(bytes) if bytes.is_empty() => break,
                         Ok(_) => {}
@@ -460,7 +545,7 @@ impl<'c> WinrmPsrpTransport<'c> {
                 debug!("PSRP stopped command: still running, left as it is");
             }
         }
-        self.stop.discard();
+        self.clear_active_command();
     }
 
     fn shell(&self) -> Result<&Shell<'c>> {
@@ -665,18 +750,29 @@ fn classify_receive(
             // poll first; this is the fallback for one that gets through.
             // Only fatal SOAP faults (e.g. shell died, access denied) should
             // propagate.
-            debug!(%code, %reason, "PSRP recv_chunk: w:TimedOut — retrying");
+            debug!(
+                code = %escape_remote_text(code, MAX_SERVER_MESSAGE_CHARS),
+                reason = %escape_remote_text(reason, MAX_SERVER_MESSAGE_CHARS),
+                "PSRP recv_chunk: w:TimedOut — retrying"
+            );
             Ok(Poll::Retry)
         }
         Err(WinrmError::Soap(SoapError::Fault { ref code, .. }))
             if stop_signalled && code.contains("InvalidSelectors") =>
         {
-            debug!(%code, "PSRP recv_chunk: command gone after the stop signal");
+            debug!(
+                code = %escape_remote_text(code, MAX_SERVER_MESSAGE_CHARS),
+                "PSRP recv_chunk: command gone after the stop signal"
+            );
             Err(PsrpError::Stopped)
         }
         Err(e) => {
             if let WinrmError::Soap(SoapError::Fault { code, reason, .. }) = &e {
-                warn!(%code, %reason, "PSRP transport SOAP fault — shell likely dead");
+                warn!(
+                    code = %escape_remote_text(code, MAX_SERVER_MESSAGE_CHARS),
+                    reason = %escape_remote_text(reason, MAX_SERVER_MESSAGE_CHARS),
+                    "PSRP transport SOAP fault — shell likely dead"
+                );
             }
             Err(PsrpError::Winrm(e))
         }
@@ -686,14 +782,23 @@ fn classify_receive(
 #[async_trait]
 impl PsrpTransport for WinrmPsrpTransport<'_> {
     async fn send_fragment(&self, bytes: &[u8]) -> Result<()> {
-        self.shell()?
-            .send_input(&self.command_id, bytes, false)
-            .await?;
+        let shell = self.shell()?;
+        shell.send_input(shell.shell_id(), bytes, false).await?;
+        Ok(())
+    }
+
+    async fn send_pipeline_fragment(
+        &mut self,
+        bytes: &[u8],
+        pipeline_id: uuid::Uuid,
+    ) -> Result<()> {
+        let shell = self.shell()?;
+        let target = self.stream.pipeline_target(shell.shell_id(), pipeline_id)?;
+        shell.send_input(target, bytes, false).await?;
         Ok(())
     }
 
     async fn recv_chunk(&mut self) -> Result<Vec<u8>> {
-        let mut timeouts = TimeoutStreak::default();
         loop {
             // The wait the last empty polls earned (see `PollPacer`). Kept
             // in `self`: dropped half-way, it is finished by the next call.
@@ -710,14 +815,15 @@ impl PsrpTransport for WinrmPsrpTransport<'_> {
                     .shell
                     .as_ref()
                     .ok_or_else(|| PsrpError::protocol("transport closed"))?;
-                let (shell, command_id) = (Arc::clone(shell), self.command_id.clone());
+                let target = self.stream.recv_target(shell.shell_id()).to_owned();
+                let shell = Arc::clone(shell);
                 // Cancel-safe: a dropped call leaves this Receive parked for
                 // the next one (see `Parked`), and the stop signal in
                 // flight, if any, too.
                 let driven = receive_while_stopping(
                     &mut self.receive,
                     &mut self.stop,
-                    move || async move { shell.receive_next(&command_id).await },
+                    move || async move { shell.receive_next(&target).await },
                     |answer| answer.map_err(PsrpError::Winrm),
                 )
                 .await;
@@ -741,12 +847,13 @@ impl PsrpTransport for WinrmPsrpTransport<'_> {
             let stop_signalled = self
                 .stop_signalled
                 .load(std::sync::atomic::Ordering::SeqCst);
-            let step = receive_step(polled, stop_signalled, &mut timeouts, &mut self.done)?;
-            let progressed = matches!(&step, Step::Deliver(bytes) if !bytes.is_empty());
-            self.resume_at = self
-                .pacer
-                .delay_after(elapsed, progressed)
-                .and_then(|delay| tokio::time::Instant::now().checked_add(delay));
+            let had_command = self.stream.active_command.is_some();
+            let outcome = self.stream.on_receive(polled, stop_signalled, elapsed);
+            if had_command && self.stream.active_command.is_none() {
+                self.finish_command_cleanup();
+            }
+            let (step, delay) = outcome?;
+            self.resume_at = delay.and_then(|d| tokio::time::Instant::now().checked_add(d));
             if let Step::Deliver(bytes) = step {
                 return Ok(bytes);
             }
@@ -790,7 +897,10 @@ impl PsrpTransport for WinrmPsrpTransport<'_> {
             .shell
             .as_ref()
             .ok_or_else(|| PsrpError::protocol("transport closed"))?;
-        let (shell, command_id) = (Arc::clone(shell), self.command_id.clone());
+        let Some(command_id) = self.stream.active_command.clone() else {
+            return Ok(());
+        };
+        let shell = Arc::clone(shell);
         let signal = Box::pin(async move { shell.signal_ctrl_c(&command_id).await });
         if let Some(answer) = signal_within(&self.stop, STOP_SIGNAL_GRACE, signal).await {
             answer?;
@@ -1262,8 +1372,8 @@ mod parked_tests {
 #[cfg(test)]
 mod classify_tests {
     use super::{
-        MAX_CONSECUTIVE_TIMEOUTS, Poll, PollPacer, Step, TimeoutStreak, classify_receive,
-        receive_step, still_stopping,
+        MAX_CONSECUTIVE_TIMEOUTS, Poll, PollPacer, Step, TimeoutStreak, WinrmStreamState,
+        classify_receive, receive_step, still_stopping,
     };
     use std::time::Duration;
 
@@ -1646,5 +1756,130 @@ mod classify_tests {
         assert!(!still_stopping(&late(fault("w:InvalidSelectors"))));
         assert!(!still_stopping(&late(fault("w:AccessDenied"))));
         assert!(!still_stopping(&PsrpError::Stopped));
+    }
+
+    /// Regression: `active_command` stays separate from `shell_id` and resets
+    /// back to the shell once the command ends (`CommandState/Done` or
+    /// `Stopped`), so pool-level operations (`request_session_key`, etc.)
+    /// after a pipeline target the shell rather than the finished command.
+    #[test]
+    fn active_command_resets_to_shell_after_done_or_stopped() {
+        let shell_id = "SHELL-1";
+        let pid = uuid::Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111);
+        let mut state = WinrmStreamState::default();
+
+        // Before any pipeline: recv targets the shell; nil pipeline sends
+        // target the shell; non-nil pipeline sends fail clearly.
+        assert_eq!(state.recv_target(shell_id), shell_id);
+        assert_eq!(
+            state.pipeline_target(shell_id, uuid::Uuid::nil()).unwrap(),
+            shell_id
+        );
+        let err = state.pipeline_target(shell_id, pid).unwrap_err();
+        assert!(
+            err.to_string().contains("no active pipeline command"),
+            "{err}"
+        );
+
+        // Start a pipeline: recv and non-nil pipeline sends target `CMD-1`,
+        // while nil (RunspacePoolHostResponse) still targets the shell.
+        state.command_started("CMD-1".into());
+        assert_eq!(state.recv_target(shell_id), "CMD-1");
+        assert_eq!(state.pipeline_target(shell_id, pid).unwrap(), "CMD-1");
+        assert_eq!(
+            state.pipeline_target(shell_id, uuid::Uuid::nil()).unwrap(),
+            shell_id
+        );
+
+        // Regular output keeps the command active.
+        let (step, _) = state
+            .on_receive(Ok(output()), false, Duration::from_millis(5))
+            .unwrap();
+        assert_eq!(step, Step::Deliver(b"x".to_vec()));
+        assert_eq!(state.recv_target(shell_id), "CMD-1");
+
+        // Final chunk with `done = true` delivers bytes and resets back to the
+        // shell with `done = false` so the next shell-level Receive works.
+        let mut final_out = output();
+        final_out.done = true;
+        let (step, delay) = state
+            .on_receive(Ok(final_out), false, Duration::from_millis(5))
+            .unwrap();
+        assert_eq!(step, Step::Deliver(b"x".to_vec()));
+        assert_eq!(delay, None);
+        assert_eq!(state.active_command, None);
+        assert!(!state.done);
+        assert_eq!(state.recv_target(shell_id), shell_id);
+        assert!(state.pipeline_target(shell_id, pid).is_err());
+
+        // `Stopped` (`InvalidSelectors` after stop signal) also clears the
+        // active command back to the shell.
+        state.command_started("CMD-2".into());
+        let err = state
+            .on_receive(
+                Err(fault("w:InvalidSelectors")),
+                true,
+                Duration::from_millis(5),
+            )
+            .unwrap_err();
+        assert!(matches!(err, PsrpError::Stopped), "{err:?}");
+        assert_eq!(state.active_command, None);
+        assert!(!state.done);
+        assert_eq!(state.recv_target(shell_id), shell_id);
+    }
+
+    /// Regression: `TimeoutStreak` lives on the transport stream state rather
+    /// than on `recv_chunk`'s stack, so dropping `recv_chunk` in a `select!`
+    /// between timeouts cannot reset the 3-timeout cap.
+    #[test]
+    fn timeout_streak_persists_across_calls_and_resets_on_answer_or_new_command() {
+        let mut state = WinrmStreamState::default();
+        // Two separate calls hit client-side timeouts (simulating `select!`
+        // drops between calls).
+        let (step, _) = state
+            .on_receive(Err(WinrmError::Timeout(1)), false, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(step, Step::Again);
+        let (step, _) = state
+            .on_receive(Err(WinrmError::Timeout(2)), false, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(step, Step::Again);
+        // The third fails immediately instead of restarting from 1.
+        let err = state
+            .on_receive(Err(WinrmError::Timeout(3)), false, Duration::from_secs(1))
+            .unwrap_err();
+        assert!(matches!(err, PsrpError::Winrm(WinrmError::Timeout(3))));
+
+        // Starting a new command resets the streak.
+        state.command_started("CMD-1".into());
+        assert_eq!(
+            state
+                .on_receive(Err(WinrmError::Timeout(1)), false, Duration::from_secs(1))
+                .unwrap()
+                .0,
+            Step::Again
+        );
+        // A normal server answer resets the streak too.
+        assert_eq!(
+            state
+                .on_receive(Ok(empty(false)), false, Duration::from_secs(1))
+                .unwrap()
+                .0,
+            Step::Again
+        );
+        assert_eq!(
+            state
+                .on_receive(Err(WinrmError::Timeout(1)), false, Duration::from_secs(1))
+                .unwrap()
+                .0,
+            Step::Again
+        );
+        assert_eq!(
+            state
+                .on_receive(Err(WinrmError::Timeout(2)), false, Duration::from_secs(1))
+                .unwrap()
+                .0,
+            Step::Again
+        );
     }
 }

@@ -13,7 +13,7 @@ use crate::clixml::{PsObject, PsValue, to_clixml};
 use crate::error::{PsrpError, Result};
 use crate::message::MessageType;
 use crate::pipeline::{PipelineState, stop_abandoned_pipeline};
-use crate::runspace::RunspacePool;
+use crate::runspace::{RunspacePool, RunspacePoolState};
 use crate::transport::PsrpTransport;
 
 /// Bitmask of command types to query, mirroring
@@ -80,6 +80,48 @@ pub struct ParameterMetadata {
     pub position: Option<i32>,
 }
 
+fn unwrap_value(value: &PsValue) -> &PsValue {
+    match value {
+        PsValue::Object(obj) => obj.get("_value").unwrap_or(value),
+        other => other,
+    }
+}
+
+fn extract_parameters(value: &PsValue) -> Vec<ParameterMetadata> {
+    match unwrap_value(value) {
+        PsValue::Dict(entries) => entries
+            .iter()
+            .filter_map(|(k, v)| {
+                if let Some(mut pm) = ParameterMetadata::from_ps_value(v) {
+                    if pm.name.is_empty()
+                        && let Some(key_name) = k.as_str()
+                    {
+                        pm.name = key_name.to_string();
+                    }
+                    Some(pm)
+                } else {
+                    k.as_str().map(|key_name| ParameterMetadata {
+                        name: key_name.to_string(),
+                        ..ParameterMetadata::default()
+                    })
+                }
+            })
+            .collect(),
+        PsValue::List(list) => list
+            .iter()
+            .filter_map(|item| {
+                ParameterMetadata::from_ps_value(item).or_else(|| {
+                    item.as_str().map(|name| ParameterMetadata {
+                        name: name.to_string(),
+                        ..ParameterMetadata::default()
+                    })
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl CommandMetadata {
     pub(crate) fn from_ps_object(value: &PsValue) -> Option<Self> {
         let obj = value.properties()?;
@@ -94,14 +136,12 @@ impl CommandMetadata {
                 .and_then(PsValue::as_str)
                 .map(str::to_string),
             has_common_parameters: obj.get("HasCommonParameters").and_then(PsValue::as_bool),
-            command_type: obj.get("CommandType").and_then(PsValue::as_i32),
-            parameters: match obj.get("Parameters") {
-                Some(PsValue::List(list)) => list
-                    .iter()
-                    .filter_map(ParameterMetadata::from_ps_value)
-                    .collect(),
-                _ => Vec::new(),
-            },
+            command_type: obj
+                .get("CommandType")
+                .and_then(|v| unwrap_value(v).as_i32()),
+            parameters: obj
+                .get("Parameters")
+                .map_or_else(Vec::new, extract_parameters),
         })
     }
 }
@@ -158,6 +198,7 @@ impl<T: PsrpTransport> RunspacePool<T> {
         patterns: &[&str],
         command_type: CommandType,
     ) -> Result<Vec<CommandMetadata>> {
+        self.ensure_state(RunspacePoolState::Opened)?;
         let rpid = self.id();
         let body = build_get_command_metadata_body(patterns, command_type);
         self.send_pipeline_message(MessageType::GetCommandMetadata, pid, body)
@@ -359,7 +400,6 @@ mod tests {
 
     use crate::fragment::encode_message;
     use crate::message::{Destination, PsrpMessage};
-    use crate::runspace::RunspacePoolState;
     use crate::transport::mock::MockTransport;
     use uuid::Uuid;
 
@@ -720,5 +760,107 @@ mod tests {
         let double = CommandType::CMDLET | CommandType::CMDLET;
         assert!(double.contains(CommandType::CMDLET));
         assert_eq!(double.bits(), CommandType::CMDLET.bits());
+    }
+
+    #[test]
+    fn decode_command_metadata_from_real_clixml_dict_and_enum() {
+        let xml = concat!(
+            r#"<Obj RefId="0"><MS>"#,
+            r#"<S N="Name">Get-Process</S>"#,
+            r#"<S N="Namespace">Microsoft.PowerShell.Management</S>"#,
+            r#"<B N="HasCommonParameters">true</B>"#,
+            r#"<Obj N="CommandType" RefId="1"><TN RefId="0">"#,
+            "<T>System.Management.Automation.CommandTypes</T><T>System.Enum</T></TN>",
+            "<ToString>Cmdlet</ToString><I32>8</I32></Obj>",
+            r#"<Obj N="Parameters" RefId="2"><DCT>"#,
+            r#"<En><S N="Key">Name</S><Obj N="Value" RefId="3"><MS>"#,
+            r#"<S N="Name">Name</S><S N="ParameterType">System.String[]</S>"#,
+            r#"<B N="IsMandatory">false</B><I32 N="Position">0</I32>"#,
+            "</MS></Obj></En>",
+            r#"<En><S N="Key">Force</S><Nil N="Value"/></En>"#,
+            "</DCT></Obj>",
+            "</MS></Obj>",
+        );
+        let values = crate::clixml::parse_clixml(xml).unwrap();
+        let cm = CommandMetadata::from_ps_object(&values[0]).unwrap();
+        assert_eq!(cm.name, "Get-Process");
+        assert_eq!(
+            cm.namespace.as_deref(),
+            Some("Microsoft.PowerShell.Management")
+        );
+        assert_eq!(cm.has_common_parameters, Some(true));
+        assert_eq!(cm.command_type, Some(8));
+        assert_eq!(cm.parameters.len(), 2);
+        assert_eq!(cm.parameters[0].name, "Name");
+        assert_eq!(
+            cm.parameters[0].parameter_type.as_deref(),
+            Some("System.String[]")
+        );
+        assert_eq!(cm.parameters[0].is_mandatory, Some(false));
+        assert_eq!(cm.parameters[0].position, Some(0));
+        assert_eq!(cm.parameters[1].name, "Force");
+        assert_eq!(cm.parameters[1].parameter_type, None);
+    }
+
+    #[test]
+    fn decode_command_metadata_wrapped_list_and_bare_dict() {
+        let xml = concat!(
+            r#"<Obj RefId="0"><MS>"#,
+            r#"<S N="Name">Get-Date</S>"#,
+            r#"<Obj N="Parameters" RefId="1"><LST><S>Format</S><S>UFormat</S></LST></Obj>"#,
+            "</MS></Obj>",
+        );
+        let values = crate::clixml::parse_clixml(xml).unwrap();
+        let cm = CommandMetadata::from_ps_object(&values[0]).unwrap();
+        let names: Vec<_> = cm.parameters.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Format", "UFormat"]);
+
+        // Bare PsValue::Dict with a value object omitting Name falls back to the key.
+        let bare = PsObject::new()
+            .with("Name", PsValue::String("Get-Item".into()))
+            .with(
+                "Parameters",
+                PsValue::Dict(vec![(
+                    PsValue::String("Path".into()),
+                    PsValue::Object(PsObject::new().with("IsMandatory", PsValue::Bool(true))),
+                )]),
+            );
+        let cm = CommandMetadata::from_ps_object(&PsValue::Object(bare)).unwrap();
+        assert_eq!(cm.parameters.len(), 1);
+        assert_eq!(cm.parameters[0].name, "Path");
+        assert_eq!(cm.parameters[0].is_mandatory, Some(true));
+    }
+
+    #[tokio::test]
+    async fn get_command_metadata_rejects_non_opened_pool() {
+        let t = MockTransport::new();
+        let (mut pool, pid) = pool_answering(&t, &[]).await;
+        // Break the pool via a failed session-key exchange receiving Broken state.
+        t.push_incoming(encode_message(
+            2,
+            &wire_msg(
+                MessageType::RunspacePoolState,
+                to_clixml(&PsValue::Object(PsObject::new().with(
+                    "RunspaceState",
+                    PsValue::I32(RunspacePoolState::Broken as i32),
+                ))),
+            ),
+        ));
+        let _ = pool.request_session_key().await;
+        assert_eq!(pool.state(), RunspacePoolState::Broken);
+
+        let err = pool
+            .get_command_metadata_as(pid, &["Get-*"], CommandType::CMDLET)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                PsrpError::BadState { expected, actual }
+                    if expected == "Opened" && actual == "Broken"
+            ),
+            "{err:?}"
+        );
+        let _ = pool.close().await;
     }
 }

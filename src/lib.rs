@@ -97,6 +97,7 @@ pub mod error;
 pub mod fragment;
 pub mod host;
 #[cfg(feature = "__internal")]
+#[doc(hidden)]
 pub mod internal;
 pub mod message;
 pub mod metadata;

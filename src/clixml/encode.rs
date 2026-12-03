@@ -148,9 +148,9 @@ fn format_float(v: f64) -> String {
         "NaN".into()
     } else if v.is_infinite() {
         if v.is_sign_positive() {
-            "Infinity".into()
+            "INF".into()
         } else {
-            "-Infinity".into()
+            "-INF".into()
         }
     } else {
         format!("{v}")
@@ -1088,14 +1088,14 @@ mod tests {
     #[test]
     fn double_special_values() {
         assert_eq!(to_clixml(&PsValue::Double(f64::NAN)), "<Db>NaN</Db>");
-        assert_eq!(
-            to_clixml(&PsValue::Double(f64::INFINITY)),
-            "<Db>Infinity</Db>"
-        );
+        assert_eq!(to_clixml(&PsValue::Double(f64::INFINITY)), "<Db>INF</Db>");
         assert_eq!(
             to_clixml(&PsValue::Double(f64::NEG_INFINITY)),
-            "<Db>-Infinity</Db>"
+            "<Db>-INF</Db>"
         );
+        assert_eq!(to_clixml(&PsValue::F32(f32::NAN)), "<Sg>NaN</Sg>");
+        assert_eq!(to_clixml(&PsValue::F32(f32::INFINITY)), "<Sg>INF</Sg>");
+        assert_eq!(to_clixml(&PsValue::F32(f32::NEG_INFINITY)), "<Sg>-INF</Sg>");
     }
 
     #[test]

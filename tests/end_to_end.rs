@@ -16,7 +16,7 @@
     reason = "test code"
 )]
 
-use psrp_rs::fragment::encode_message;
+use psrp_rs::fragment::{Reassembler, encode_message};
 use psrp_rs::message::{Destination, MessageType, PsrpMessage};
 use psrp_rs::pipeline::PipelineState;
 use psrp_rs::{
@@ -27,6 +27,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+type PipelineResponder = Box<dyn FnOnce(Uuid, Uuid) -> Vec<Vec<u8>> + Send>;
+
 /// A transport backed by two in-memory queues.
 #[derive(Clone, Default)]
 pub struct VecTransport {
@@ -34,6 +36,7 @@ pub struct VecTransport {
     pub outbox: Arc<Mutex<Vec<Vec<u8>>>>,
     pub closed: Arc<Mutex<bool>>,
     pub stopped: Arc<Mutex<bool>>,
+    responders: Arc<Mutex<VecDeque<PipelineResponder>>>,
 }
 
 impl VecTransport {
@@ -49,6 +52,15 @@ impl VecTransport {
         self.inbox.lock().unwrap().push_front(bytes);
     }
 
+    /// Queue a responder that produces server chunks once the client sends a
+    /// `CreatePipeline` fragment, receiving the real `(rpid, pid)` off the wire.
+    pub fn on_pipeline<F>(&self, respond: F)
+    where
+        F: FnOnce(Uuid, Uuid) -> Vec<Vec<u8>> + Send + 'static,
+    {
+        self.responders.lock().unwrap().push_back(Box::new(respond));
+    }
+
     pub fn sent(&self) -> Vec<Vec<u8>> {
         self.outbox.lock().unwrap().clone()
     }
@@ -58,6 +70,28 @@ impl VecTransport {
 impl PsrpTransport for VecTransport {
     async fn send_fragment(&self, bytes: &[u8]) -> Result<()> {
         self.outbox.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }
+
+    async fn execute_pipeline(&mut self, fragment_bytes: &[u8], pipeline_id: Uuid) -> Result<()> {
+        self.outbox.lock().unwrap().push(fragment_bytes.to_vec());
+        let mut reassembler = Reassembler::new();
+        let payloads = reassembler.feed(fragment_bytes)?;
+        assert_eq!(
+            payloads.len(),
+            1,
+            "expected a single CreatePipeline message"
+        );
+        let msg = PsrpMessage::decode(&payloads[0])?;
+        assert_eq!(msg.message_type, MessageType::CreatePipeline);
+        assert_eq!(msg.pid, pipeline_id);
+
+        if let Some(respond) = self.responders.lock().unwrap().pop_front() {
+            let mut inbox = self.inbox.lock().unwrap();
+            for chunk in respond(msg.rpid, msg.pid) {
+                inbox.push_back(chunk);
+            }
+        }
         Ok(())
     }
 
@@ -113,48 +147,49 @@ fn pipeline_state_message(state: PipelineState, rpid: Uuid, pid: Uuid) -> Vec<u8
 #[tokio::test]
 async fn open_pool_and_run_script() {
     let transport = VecTransport::new();
-    // Open handshake first; pipeline messages get pushed once we know the
-    // pool's RPID (and we can force a known PID on the pipeline).
+    // Open handshake first; pipeline responses are generated from the real
+    // `(rpid, pid)` read out of the `CreatePipeline` fragment.
     transport.push(encode_message(1, &opened_state_message()));
     let mut pool = RunspacePool::open_with_transport(transport.clone())
         .await
         .unwrap();
     assert_eq!(pool.state(), RunspacePoolState::Opened);
-    let rpid = pool.id();
-    let pid = Uuid::new_v4();
-    transport.push(encode_message(
-        10,
-        &wire_msg_with(
-            MessageType::PipelineOutput,
-            "<S>hello</S>".into(),
-            rpid,
-            pid,
-        ),
-    ));
-    transport.push(encode_message(
-        11,
-        &wire_msg_with(
-            MessageType::PipelineOutput,
-            "<I32>42</I32>".into(),
-            rpid,
-            pid,
-        ),
-    ));
-    transport.push(encode_message(
-        12,
-        &pipeline_state_message(PipelineState::Completed, rpid, pid),
-    ));
-    let out = Pipeline::new("whatever")
-        .__with_forced_pid_for_test(pid)
-        .run(&mut pool)
-        .await
-        .unwrap();
+    let expected_rpid = pool.id();
+    transport.on_pipeline(move |rpid, pid| {
+        assert_eq!(rpid, expected_rpid);
+        assert_ne!(pid, Uuid::nil());
+        vec![
+            encode_message(
+                10,
+                &wire_msg_with(
+                    MessageType::PipelineOutput,
+                    "<S>hello</S>".into(),
+                    rpid,
+                    pid,
+                ),
+            ),
+            encode_message(
+                11,
+                &wire_msg_with(
+                    MessageType::PipelineOutput,
+                    "<I32>42</I32>".into(),
+                    rpid,
+                    pid,
+                ),
+            ),
+            encode_message(
+                12,
+                &pipeline_state_message(PipelineState::Completed, rpid, pid),
+            ),
+        ]
+    });
+    let out = Pipeline::new("whatever").run(&mut pool).await.unwrap();
     assert_eq!(out, vec![PsValue::String("hello".into()), PsValue::I32(42)]);
     pool.close().await.unwrap();
     assert!(*transport.closed.lock().unwrap());
     assert!(
         !transport.sent().is_empty(),
-        "aucun message envoyé par le transport"
+        "no messages sent by the transport"
     );
 }
 
@@ -165,32 +200,36 @@ async fn pipeline_with_command_builder() {
     let mut pool = RunspacePool::open_with_transport(transport.clone())
         .await
         .unwrap();
-    let rpid = pool.id();
-    let pid = Uuid::new_v4();
-    transport.push(encode_message(
-        2,
-        &wire_msg_with(
-            MessageType::PipelineOutput,
-            to_clixml(&PsValue::Object(
-                PsObject::new()
-                    .with("Name", PsValue::String("svchost".into()))
-                    .with("Id", PsValue::I32(1234)),
-            )),
-            rpid,
-            pid,
-        ),
-    ));
-    transport.push(encode_message(
-        3,
-        &pipeline_state_message(PipelineState::Completed, rpid, pid),
-    ));
+    let expected_rpid = pool.id();
+    transport.on_pipeline(move |rpid, pid| {
+        assert_eq!(rpid, expected_rpid);
+        assert_ne!(pid, Uuid::nil());
+        vec![
+            encode_message(
+                2,
+                &wire_msg_with(
+                    MessageType::PipelineOutput,
+                    to_clixml(&PsValue::Object(
+                        PsObject::new()
+                            .with("Name", PsValue::String("svchost".into()))
+                            .with("Id", PsValue::I32(1234)),
+                    )),
+                    rpid,
+                    pid,
+                ),
+            ),
+            encode_message(
+                3,
+                &pipeline_state_message(PipelineState::Completed, rpid, pid),
+            ),
+        ]
+    });
 
     let pipeline = Pipeline::empty()
         .add_command(
             Command::new("Get-Process").with_parameter("Name", PsValue::String("svchost".into())),
         )
-        .add_command(Command::new("Select-Object").with_parameter("First", PsValue::I32(1)))
-        .__with_forced_pid_for_test(pid);
+        .add_command(Command::new("Select-Object").with_parameter("First", PsValue::I32(1)));
 
     let result = pipeline.run_all_streams(&mut pool).await.unwrap();
     assert_eq!(result.state, PipelineState::Completed);
@@ -212,8 +251,9 @@ async fn handshake_sends_expected_messages() {
     // We must have sent exactly two fragments: SessionCapability + InitRunspacePool.
     assert_eq!(transport.sent().len(), 2);
     pool.close().await.unwrap();
-    // After close we sent one more message (CloseRunspacePool).
-    assert_eq!(transport.sent().len(), 3);
+    // MS-PSRP closes a runspace pool at the transport layer (no CloseRunspacePool message).
+    assert_eq!(transport.sent().len(), 2);
+    assert!(*transport.closed.lock().unwrap());
 }
 
 /// Live integration test against a real Windows host. Gated by env vars

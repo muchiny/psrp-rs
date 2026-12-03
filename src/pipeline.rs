@@ -11,7 +11,7 @@ use crate::message::{MessageType, PsrpMessage};
 use crate::records::{
     ErrorRecord, FromPsObject, InformationRecord, ProgressRecord, TraceRecord, WarningRecord,
 };
-use crate::runspace::RunspacePool;
+use crate::runspace::{RunspacePool, RunspacePoolState};
 use crate::transport::PsrpTransport;
 
 impl PipelineResult {
@@ -221,6 +221,7 @@ pub struct Pipeline {
     /// fresh v4 UUID is generated). Set via the doc-hidden
     /// `__with_forced_pid_for_test` to allow unit tests to seed mock
     /// inboxes with messages targeting a known PID.
+    #[cfg(any(test, feature = "__internal"))]
     pub(crate) forced_pid: Option<Uuid>,
 }
 
@@ -232,6 +233,7 @@ impl Pipeline {
             no_input: true,
             add_invocation_info: true,
             add_to_history: false,
+            #[cfg(any(test, feature = "__internal"))]
             forced_pid: None,
         }
     }
@@ -244,14 +246,24 @@ impl Pipeline {
             no_input: true,
             add_invocation_info: true,
             add_to_history: false,
+            #[cfg(any(test, feature = "__internal"))]
             forced_pid: None,
         }
+    }
+
+    fn allocate_pid(&self) -> Uuid {
+        #[cfg(any(test, feature = "__internal"))]
+        if let Some(pid) = self.forced_pid {
+            return pid;
+        }
+        Uuid::new_v4()
     }
 
     /// Test-only: pin the pipeline's PID to a known value so unit tests
     /// can seed mock inboxes with matching messages. Never call from
     /// production code — the security check that filters incoming
     /// messages by PID relies on the PID being unguessable.
+    #[cfg(any(test, feature = "__internal"))]
     #[doc(hidden)]
     #[must_use]
     pub fn __with_forced_pid_for_test(mut self, pid: Uuid) -> Self {
@@ -259,11 +271,12 @@ impl Pipeline {
         self
     }
 
-    /// Enable client-to-server input streaming for this pipeline.
+    /// Enable or disable client-to-server input streaming for this pipeline.
     ///
-    /// Setting this to `true` (the default for [`start`](Self::start)-based
-    /// streaming) signals the server that it should wait for
-    /// `PipelineInput` messages before running.
+    /// Defaults to `false` (`NoInput=true`, so the script runs immediately
+    /// without waiting for input). Call `.with_input(true)` before
+    /// [`start`](Self::start) to signal the server that it should wait for
+    /// `PipelineInput` messages sent via [`PipelineHandle::write_input`].
     #[must_use]
     pub fn with_input(mut self, streaming: bool) -> Self {
         self.no_input = !streaming;
@@ -345,10 +358,11 @@ impl Pipeline {
         self,
         pool: &mut RunspacePool<T>,
     ) -> Result<PipelineHandle<'_, T>> {
+        pool.ensure_state(RunspacePoolState::Opened)?;
         if self.commands.is_empty() {
             return Err(PsrpError::protocol("pipeline is empty"));
         }
-        let pid = self.forced_pid.unwrap_or_else(Uuid::new_v4);
+        let pid = self.allocate_pid();
         let rpid = pool.id();
         let body = self.create_pipeline_xml();
         pool.send_pipeline_message(MessageType::CreatePipeline, pid, body)
@@ -383,10 +397,11 @@ impl Pipeline {
         pool: &mut RunspacePool<T>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<PipelineResult> {
+        pool.ensure_state(RunspacePoolState::Opened)?;
         if self.commands.is_empty() {
             return Err(PsrpError::protocol("pipeline is empty"));
         }
-        let pid = self.forced_pid.unwrap_or_else(Uuid::new_v4);
+        let pid = self.allocate_pid();
         let rpid = pool.id();
         let body = self.create_pipeline_xml();
         pool.send_pipeline_message(MessageType::CreatePipeline, pid, body)
@@ -428,8 +443,8 @@ impl Pipeline {
     }
 
     /// Build the outer `CreatePipeline` XML that wraps the command list.
-    #[doc(hidden)]
-    pub fn __create_pipeline_xml_for_test(&self) -> String {
+    #[cfg(test)]
+    fn __create_pipeline_xml_for_test(&self) -> String {
         self.create_pipeline_xml()
     }
 }
@@ -786,7 +801,6 @@ mod tests {
     use crate::clixml::to_clixml;
     use crate::fragment::encode_message;
     use crate::message::{Destination, PsrpMessage};
-    use crate::runspace::RunspacePoolState;
     use crate::transport::mock::MockTransport;
 
     /// `failure_message` with the default budget (shadows the glob import).
@@ -2065,5 +2079,49 @@ mod tests {
         );
         assert_eq!(ignored.unwrap(), None);
         assert_eq!(result.output, vec![PsValue::I32(0)]);
+    }
+
+    #[tokio::test]
+    async fn start_and_run_reject_non_opened_pool() {
+        let t = MockTransport::new();
+        let mut pool = opened_pool_with(&t).await;
+        // Drive the pool into Broken via a server state message during key exchange.
+        let broken = make_state_message(
+            MessageType::RunspacePoolState,
+            "RunspaceState",
+            RunspacePoolState::Broken as i32,
+            Uuid::nil(),
+            Uuid::nil(),
+        );
+        t.push_incoming(encode_message(2, &broken));
+        let _ = pool.request_session_key().await;
+        assert_eq!(pool.state(), RunspacePoolState::Broken);
+
+        let start_err = Pipeline::new("Get-Date")
+            .start(&mut pool)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &start_err,
+                PsrpError::BadState { expected, actual }
+                    if expected == "Opened" && actual == "Broken"
+            ),
+            "{start_err:?}"
+        );
+
+        let run_err = Pipeline::new("Get-Date")
+            .run_all_streams(&mut pool)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &run_err,
+                PsrpError::BadState { expected, actual }
+                    if expected == "Opened" && actual == "Broken"
+            ),
+            "{run_err:?}"
+        );
+        let _ = pool.close().await;
     }
 }

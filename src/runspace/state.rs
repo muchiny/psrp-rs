@@ -146,7 +146,6 @@ impl RunspacePoolStateMachine {
         if self.state != RunspacePoolState::BeforeOpen {
             return Vec::new();
         }
-        self.state = RunspacePoolState::Opening;
         let actions = vec![
             Action::SendMessage {
                 message_type: MessageType::SessionCapability,
@@ -161,15 +160,17 @@ impl RunspacePoolStateMachine {
         actions
     }
 
-    /// Produce the actions required to **reconnect** to a previously
-    /// disconnected runspace pool.
+    /// Transition a resumable runspace pool back to `Opened` after an
+    /// existing-client transport reconnect.
     ///
-    /// PSRP §3.1.4.1 — the client sends a `ConnectRunspacePool` (`0x0002_100B`)
-    /// message and the server responds with the current pool state. We
-    /// re-emit the `SessionCapability` first to renegotiate protocol
-    /// versions.
+    /// Over WS-Management, reconnecting with the original `SessionId` resumes
+    /// the server-side shell while leaving the runspace pool in `Opened`
+    /// state, so the server expects no PSRP handshake and emits no new state.
+    /// This method therefore returns no actions and moves a `BeforeOpen` or
+    /// `Disconnected` machine straight to `Opened`.
     ///
-    /// Like [`open`](Self::open), a terminal machine refuses.
+    /// Like [`open`](Self::open), a terminal or non-resumable machine refuses
+    /// and stays in its current state.
     pub fn connect(&mut self) -> Vec<Action> {
         if self.is_terminal() {
             return Vec::new();
@@ -278,22 +279,24 @@ impl RunspacePoolStateMachine {
         )
     }
 
-    /// Produce the actions required to close the pool.
+    /// Transition the pool to `Closing` so the transport can tear down the
+    /// remote shell.
     ///
-    /// Like [`open`](Self::open), a terminal machine refuses: it returns no
-    /// actions and stays where it is. Moving it to `Closing`, which is not
-    /// terminal, would let a later `open` restart the handshake and
-    /// resurrect the pool. PowerShell's `RemoteRunspacePoolInternal.BeginClose`
+    /// MS-PSRP defines no `CloseRunspacePool` message (`0x0002_100E` does not
+    /// exist in MS-PSRP §2.2.1): closing a pool is performed at the transport
+    /// layer (`close_shell()`, e.g. WS-Man `Delete` or OutOfProc `<Close>`).
+    /// This therefore returns no PSRP actions.
+    ///
+    /// Like [`open`](Self::open), a terminal machine refuses and stays where
+    /// it is: moving it to `Closing`, which is not terminal, would lose its
+    /// terminal status. PowerShell's `RemoteRunspacePoolInternal.BeginClose`
     /// likewise skips closing a `Closed` or `Broken` pool.
     pub fn close(&mut self) -> Vec<Action> {
         if self.is_terminal() {
             return Vec::new();
         }
         self.state = RunspacePoolState::Closing;
-        vec![Action::SendMessage {
-            message_type: MessageType::CloseRunspacePool,
-            body: "<Obj RefId=\"0\"><MS/></Obj>".into(),
-        }]
+        Vec::new()
     }
 
     /// Mark the machine as fully closed (after the transport has torn down).
@@ -656,10 +659,10 @@ mod tests {
     }
 
     #[test]
-    fn close_produces_action_and_mark_closed() {
+    fn close_transitions_to_closing_without_psrp_message_and_mark_closed() {
         let mut m = RunspacePoolStateMachine::new(Uuid::nil(), 1, 1).unwrap();
         let actions = m.close();
-        assert_eq!(actions.len(), 1);
+        assert!(actions.is_empty());
         assert_eq!(m.state(), RunspacePoolState::Closing);
         m.mark_closed();
         assert_eq!(m.state(), RunspacePoolState::Closed);
@@ -872,7 +875,7 @@ mod tests {
         let mut m = RunspacePoolStateMachine::new(Uuid::nil(), 1, 1).unwrap();
         let _ = m.open();
         m.on_message(&state_msg(RunspacePoolState::Opened)).unwrap();
-        assert!(!m.close().is_empty());
+        assert!(m.close().is_empty());
         assert_eq!(m.state(), RunspacePoolState::Closing);
 
         assert!(m.open().is_empty());

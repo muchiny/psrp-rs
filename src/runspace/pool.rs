@@ -169,12 +169,15 @@ impl Drop for DeferredHostResponse {
 impl<T: PsrpTransport> RunspacePool<T> {
     /// Open a runspace pool with the default `[1,1]` runspace bounds.
     ///
-    /// For mock transports, the opening `SessionCapability` +
-    /// `InitRunspacePool` messages are sent via `send_fragment` on the
-    /// existing transport. For real transports (e.g.
-    /// [`WinrmPsrpTransport`](crate::transport::WinrmPsrpTransport)),
-    /// use [`open_with_transport`](Self::open_with_transport) instead — it embeds the creation
-    /// fragments in the WS-Man `<creationXml>`.
+    /// Sends the opening `SessionCapability` + `InitRunspacePool` messages
+    /// over `send_fragment` on an already-connected transport — the path used
+    /// by `SshPsrpTransport` (`ssh` feature) and mock transports.
+    ///
+    /// For [`WinrmPsrpTransport`](crate::transport::WinrmPsrpTransport), which
+    /// embeds the creation fragments in the WS-Man `<creationXml>` during
+    /// shell creation, use [`build_creation_fragments`](Self::build_creation_fragments),
+    /// [`WinrmPsrpTransport::open`](crate::transport::WinrmPsrpTransport::open),
+    /// and [`open_from_transport`](Self::open_from_transport) instead.
     pub async fn open_with_transport(transport: T) -> Result<Self> {
         Self::open_with_options(transport, 1, 1).await
     }
@@ -391,7 +394,7 @@ impl<T: PsrpTransport> RunspacePool<T> {
     /// Disconnect the pool, leaving the server-side shell alive so it
     /// can be reconnected later via [`DisconnectedPool::reconnect`].
     ///
-    /// `CloseRunspacePool` is **not** sent — the runspace stays alive on
+    /// The server-side shell is **not** closed — the runspace stays alive on
     /// the server. To tear it down for good, call [`RunspacePool::close`]
     /// instead.
     pub async fn disconnect(mut self) -> Result<DisconnectedPool> {
@@ -431,8 +434,11 @@ impl<T: PsrpTransport> RunspacePool<T> {
         })
     }
 
-    /// Close the pool, sending `CloseRunspacePool` then tearing down the
-    /// transport. Consumes `self`.
+    /// Close the pool, transitioning the state machine to `Closing` and
+    /// tearing down the transport shell. Consumes `self`.
+    ///
+    /// MS-PSRP defines no `CloseRunspacePool` message; closing happens at the
+    /// transport layer (`close_shell()`).
     pub async fn close(mut self) -> Result<()> {
         if self.closed {
             return Ok(());
@@ -441,7 +447,7 @@ impl<T: PsrpTransport> RunspacePool<T> {
         let actions = self.machine.close();
         let send_result = self.execute(actions).await;
         if let Err(e) = &send_result {
-            tracing::debug!("CloseRunspacePool send failed: {e}");
+            tracing::debug!("close action failed: {e}");
         }
         self.transport.close_shell().await?;
         self.machine.mark_closed();
@@ -532,6 +538,7 @@ impl<T: PsrpTransport> RunspacePool<T> {
     /// sending a parked answer when the call is dropped, so after a timeout
     /// expires, close the pool rather than reuse it.
     pub async fn request_session_key(&mut self) -> Result<()> {
+        self.ensure_state(RunspacePoolState::Opened)?;
         if self.session_key.is_some() {
             return Ok(());
         }
@@ -1052,7 +1059,10 @@ impl DisconnectedPool {
     // Stays `async` for API stability (2.0.x): callers `.await` it, and the
     // existing-client reconnect no longer needs to send or receive anything
     // now that the transport does the WSMan Reconnect itself.
-    #[allow(clippy::unused_async_trait_impl)]
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "kept async for API stability (callers .await it); existing-client reconnect needs no I/O"
+    )]
     pub async fn reconnect<T: PsrpTransport>(self, transport: T) -> Result<RunspacePool<T>> {
         let mut machine =
             RunspacePoolStateMachine::new(self.rpid, self.min_runspaces, self.max_runspaces)?;
@@ -2893,5 +2903,39 @@ mod tests {
         };
         let sealed = crate::clixml::encode::base64_decode(sealed).unwrap();
         assert_eq!(key.decrypt_secure_string(&sealed).unwrap(), "hunter2");
+    }
+
+    #[tokio::test]
+    async fn close_sends_no_psrp_message_and_closes_shell() {
+        let t = MockTransport::new();
+        t.push_incoming(wire(1, &state_message_bytes(RunspacePoolState::Opened)));
+        let pool = RunspacePool::open_with_transport(t.clone()).await.unwrap();
+        assert_eq!(t.sent().len(), 2);
+        pool.close().await.unwrap();
+        assert_eq!(
+            t.sent().len(),
+            2,
+            "MS-PSRP has no CloseRunspacePool message"
+        );
+        assert!(*t.closed.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn request_session_key_rejects_non_opened_pool() {
+        let (t, mut pool, key) = pool_for_key_exchange().await;
+        t.push_incoming(terminal_state_reply(RunspacePoolState::Broken, "rejected"));
+        assert!(pool.exchange_session_key(key).await.is_err());
+        assert_eq!(pool.state(), RunspacePoolState::Broken);
+
+        let err = pool.request_session_key().await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                PsrpError::BadState { expected, actual }
+                    if expected == "Opened" && actual == "Broken"
+            ),
+            "{err:?}"
+        );
+        let _ = pool.close().await;
     }
 }

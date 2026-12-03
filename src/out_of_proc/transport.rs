@@ -288,11 +288,11 @@ mod tests {
 
         let err = pool.close().await.unwrap_err();
 
-        // The pool's CloseRunspacePool message (Data on the pool) goes
-        // first, and its acknowledgement never comes.
+        // The session `<Close>` packet goes directly on the pool (MS-PSRP
+        // closes at the transport layer), and its acknowledgement never comes.
         assert!(
             err.to_string().contains(
-                "PowerShell did not acknowledge Data for \
+                "PowerShell did not acknowledge Close for \
                  00000000-0000-0000-0000-000000000000 within 60 s"
             ),
             "{err}"
