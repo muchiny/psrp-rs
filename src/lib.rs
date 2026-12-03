@@ -123,7 +123,9 @@ pub use host::{
     NoInteractionHost, PsHost, Size,
 };
 pub use metadata::{CommandMetadata, CommandType, ParameterMetadata};
-pub use pipeline::{Argument, Command, Pipeline, PipelineHandle, PipelineResult, PipelineState};
+pub use pipeline::{
+    Argument, Command, Pipeline, PipelineEvent, PipelineHandle, PipelineResult, PipelineState,
+};
 pub use records::{
     ErrorCategoryInfo, ErrorRecord, ExceptionInfo, FromPsObject, InformationRecord, InvocationInfo,
     ProgressRecord, TraceRecord, WarningRecord,
