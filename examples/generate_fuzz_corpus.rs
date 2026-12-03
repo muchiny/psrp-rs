@@ -18,8 +18,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use psrp_rs::clixml::{PsObject, PsValue, to_clixml};
+use psrp_rs::clixml::{PsObject, PsValue, ps_host_info, to_clixml};
 use psrp_rs::fragment::{Fragment, MAX_FRAGMENT_PAYLOAD, encode_message, split_message};
+use psrp_rs::host::HostInfo;
 use psrp_rs::message::{Destination, MessageType, PsrpMessage};
 
 fn write(target: &str, name: &str, bytes: &[u8]) -> std::io::Result<()> {
@@ -196,6 +197,7 @@ fn clixml_seeds() -> Vec<(&'static str, String)> {
         ),
         ("bom.xml", "\u{feff}<S>bom</S>".into()),
         ("empty_string.xml", "<S></S><S/>".into()),
+        ("host_info.xml", to_clixml(&ps_host_info(&HostInfo::interactive()))),
     ]
 }
 

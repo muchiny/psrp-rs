@@ -6,6 +6,56 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Real PowerShell `PsHost` callbacks (`HostInfo`, MS-PSRP §2.2.3.14, #52)**:
+  - New types `HostInfo`, `HostDefaultData`, `Coordinates`, `Size`, and
+    `ConsoleColor` in `psrp_rs::host` (re-exported at crate root), and
+    `clixml::ps_host_info`.
+  - `PsHost::host_info` defaults to `HostInfo::interactive()` (with
+    `_isHostNull = false`, `_isHostUINull = false`, `_isHostRawUINull = false`,
+    `_useRunspaceHost = false`, and `_hostDefaultData` carrying all 10 raw-UI
+    entries); `NoInteractionHost` overrides it to `HostInfo::null()`, keeping
+    existing pools that configure no custom host byte-for-byte unchanged.
+  - `InitRunspacePool` and `CreatePipeline` emit the pool's `HostInfo`, and
+    `RunspacePool::build_creation_fragments_with_host_info` /
+    `RunspacePoolStateMachine::with_host_info` expose it on the lower-level
+    APIs.
+  - Added the `live_host_write_host_and_read_host` `#[ignore]` integration test
+    in `tests/integration_real.rs`.
+- **Real-time pipeline output streaming**:
+  - New `PipelineEvent` enum (`Output`, `Error`, `Warning`, `Verbose`, `Debug`,
+    `Information`, `Progress`, `State`).
+  - `PipelineHandle::next_event` and `PipelineHandle::next_event_with_cancel`
+    yield stream values and state transitions incrementally as they arrive,
+    dispatching `PsHost` callbacks and enforcing `ReceiveLimits::max_pipeline_size`
+    throughout. `Pipeline::run_all_streams*` and `PipelineHandle::collect*` are
+    rebased on the same receive loop.
+- **Non-breaking API ergonomics**:
+  - `RunspacePool::open_winrm(&client, host)` and `RunspacePool::open_ssh(config)`
+    (`ssh` feature) open a default pool in one call without turbofish.
+  - `RunspacePoolBuilder` configures `min_runspaces`, `max_runspaces`,
+    `host(Box<dyn PsHost>)`, `host_arc`, `host_info`, and `receive_limits(...)`
+    applied **before** the opening handshake starts.
+  - `PsValue` implements `From<T>` for `&str`, `String`, `bool`, `i8`/`i16`/
+    `i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `Vec<u8>`, `Uuid`,
+    `PsObject`, and `Vec<PsValue>`; `Display` (always rendering
+    `PsValue::SecureString` as `<SecureString>`); and accessors `is_null`,
+    `as_u32`, `as_u64`, `as_f64`, `as_list`, `as_dict`, and `as_object`.
+  - `Command::with_param` and `Command::with_arg` accept any `impl Into<PsValue>`.
+  - `BlockingRunspacePool` (`psrp_rs::blocking::BlockingRunspacePool`, also
+    re-exported at crate root) keeps a synchronous runspace pool alive across
+    multiple `run_script` / `run_pipeline` calls (`open_winrm`, `open_ssh`,
+    `open_with_transport`, `open_with_builder`, `close`).
+  - Executable examples: `examples/winrm_basic.rs`, `examples/ssh_basic.rs`
+    (`--features ssh`), and `examples/streaming.rs`.
+- **SSH agent authentication (`SshAuth::Agent`, `ssh` feature)**:
+  - Connects via `SSH_AUTH_SOCK` on Unix and the OpenSSH named pipe
+    (`\\.\pipe\openssh-ssh-agent`) with fallback to Pageant on Windows.
+  - Iterates `request_identities()` (supporting both public keys and OpenSSH
+    certificates), negotiates `best_supported_rsa_hash()` once for RSA
+    identities, and enforces `SshConfig::connect_timeout` across every step.
+
 ## [5.0.0] — 2026-11-15
 
 `winrm-rs` 3.0.0 or later is now required. The `AuthMethod`,

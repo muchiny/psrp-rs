@@ -19,9 +19,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use psrp_rs::{
-//!     AuthMethod, RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials, WinrmPsrpTransport,
-//! };
+//! use psrp_rs::{AuthMethod, RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! // HTTPS on 5986 with the server certificate validated (the default).
@@ -35,15 +33,13 @@
 //!     WinrmCredentials::new("administrator", "Passw0rd!", ""),
 //! )?;
 //!
-//! let (rpid, creation) = RunspacePool::<WinrmPsrpTransport>::build_creation_fragments(1, 1)?;
-//! let transport = WinrmPsrpTransport::open(&client, "win-host.lab", &creation).await?;
-//! let mut pool = RunspacePool::open_from_transport(transport, rpid, 1, 1).await?;
+//! let mut pool = RunspacePool::open_winrm(&client, "win-host.lab").await?;
 //!
 //! let objects = pool
 //!     .run_script("Get-Process | Select-Object -First 5 Name, Id")
 //!     .await?;
 //! for obj in objects {
-//!     println!("{obj:?}");
+//!     println!("{obj}");
 //! }
 //!
 //! pool.close().await?;
@@ -53,18 +49,20 @@
 //!
 //! # Scope
 //!
-//! Covered: the fragment and CLIXML codecs, opening a pool, running scripts
-//! or [`Pipeline`]s with every standard stream collected, pipeline input
+//! Covered: the fragment and CLIXML codecs, opening a pool
+//! ([`RunspacePool::open_winrm`], [`RunspacePoolBuilder`]), running scripts or
+//! [`Pipeline`]s with every standard stream collected or streamed in real time
+//! ([`PipelineHandle::next_event`], [`PipelineEvent`]), pipeline input
 //! streaming ([`Pipeline::with_input`], [`PipelineHandle::write_input`]),
-//! cancellation, disconnect and reconnect over WinRM
-//! ([`RunspacePool::disconnect`], [`DisconnectedPool::reconnect`]), the
-//! session-key exchange for `SecureString`, and a synchronous wrapper in the
-//! [`blocking`] module. An SSH transport sits behind the `ssh` feature.
+//! real PowerShell host callbacks ([`PsHost`], [`HostInfo`]), cancellation,
+//! disconnect and reconnect over WinRM ([`RunspacePool::disconnect`],
+//! [`DisconnectedPool::reconnect`]), the session-key exchange for
+//! `SecureString`, and synchronous wrappers in the [`blocking`] module
+//! ([`BlockingRunspacePool`]). An SSH transport (password, private key, and
+//! SSH agent authentication) sits behind the `ssh` feature.
 //!
 //! Not there yet:
 //!
-//! - host calls against a real server: a [`PsHost`] is accepted, but the
-//!   pool still declares a null host, so PowerShell never calls it;
 //! - `<Ref>`-preserving CLIXML: the decoder resolves a `<Ref>` to a copy and
 //!   the encoder writes every object in full, so shared identity does not
 //!   survive a round trip.

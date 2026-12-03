@@ -8,7 +8,7 @@ Async [PowerShell Remoting Protocol (MS-PSRP)](https://learn.microsoft.com/en-us
 [![MSRV](https://img.shields.io/badge/MSRV-1.100-blue.svg)](https://blog.rust-lang.org/)
 
 ```rust
-use psrp_rs::{RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials, WinrmPsrpTransport};
+use psrp_rs::{RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,13 +20,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         WinrmCredentials::new("administrator", "secret", ""),
     )?;
 
-    let (rpid, creation) = RunspacePool::<WinrmPsrpTransport>::build_creation_fragments(1, 1)?;
-    let transport = WinrmPsrpTransport::open(&client, "win-server", &creation).await?;
-    let mut pool = RunspacePool::open_from_transport(transport, rpid, 1, 1).await?;
+    let mut pool = RunspacePool::open_winrm(&client, "win-server").await?;
 
     let objects = pool.run_script("Get-Process | Select-Object -First 5 Name, Id").await?;
     for obj in objects {
-        println!("{obj:?}");
+        println!("{obj}");
     }
 
     pool.close().await?;
@@ -37,19 +35,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Features
 
 - **Typed PowerShell objects** -- Output stream returns `PsValue` / `PsObject` with properties, not raw strings
-- **All 7 PSRP streams** -- Output, Error, Warning, Verbose, Debug, Information, Progress, each isolated
-- **Pipeline builder** -- compose multi-command pipelines with named parameters, positional arguments, and switches
+- **All 7 PSRP streams & real-time streaming** -- Output, Error, Warning, Verbose, Debug, Information, Progress, each isolated, collected into `PipelineResult` or streamed incrementally via `PipelineHandle::next_event` / `PipelineEvent`
+- **Pipeline builder** -- compose multi-command pipelines with named parameters (`Command::with_param`), positional arguments, and switches
 - **Pipeline input** -- stream objects into a running pipeline (`Pipeline::with_input`, `PipelineHandle::write_input`)
-- **Persistent runspace pool** -- keeps the remote PowerShell host process alive across many pipelines (`wsmprovhost.exe` over WinRM, `pwsh` over SSH)
+- **Persistent runspace pool** -- keeps the remote PowerShell host process alive across many pipelines (`wsmprovhost.exe` over WinRM, `pwsh` over SSH), configurable via `RunspacePoolBuilder` (`ReceiveLimits` enforced from the handshake)
 - **Disconnect / reconnect** -- over WinRM, `RunspacePool::disconnect` leaves the runspace alive on the server and `DisconnectedPool::reconnect` resumes it
-- **Cancellation** -- `CancellationToken`-based abort for long-running scripts
+- **Cancellation** -- `CancellationToken`-based abort for long-running scripts and event streams
 - **Session-key cryptography** -- RSA key exchange + AES-256-CBC for `SecureString` encrypt/decrypt
-- **Host call dispatch** -- pluggable `PsHost` trait for interactive prompts (`Read-Host`, `Write-Host`, etc.). Not reachable against a real server yet: the pool still declares a null host, so PowerShell makes no host call ([#52](https://github.com/muchiny/psrp-rs/issues/52))
+- **Host call dispatch** -- pluggable `PsHost` trait advertising MS-PSRP §2.2.3.14 `HostInfo` / `HostDefaultData` for real `Write-Host`, `Read-Host`, prompt, and credential callbacks ([#52](https://github.com/muchiny/psrp-rs/issues/52))
 - **Command metadata** -- `Get-Command` introspection via `get_command_metadata`
 - **Bounded input** -- what the server sends is capped (`ReceiveLimits`: message size, memory per pipeline; CLIXML nesting and reference expansion), so a hostile or broken host gets an error, not the client's memory
 - **Shared pool** -- `SharedRunspacePool` for multi-task access behind `Arc<Mutex<_>>`
-- **Blocking wrapper** -- synchronous API for CLI tools and scripts
-- **SSH transport** -- feature-gated (`--features ssh`) alternative to WinRM via `russh`
+- **Blocking wrapper** -- one-shot helpers and reusable `BlockingRunspacePool` for synchronous CLI tools and scripts
+- **SSH transport** -- feature-gated (`--features ssh`) alternative to WinRM via `russh` (password, private key, and SSH agent authentication)
 - **Pure Rust crate** -- `#![forbid(unsafe_code)]`, no C code of its own; the only C in the dependency tree is `ring` (crypto for rustls and `russh`), which needs a C compiler but no system library
 
 ## Installation
@@ -352,8 +350,8 @@ disconnect/reconnect, once listed here as planned, have shipped. Still open:
 
 | Item | Status |
 |---|---|
-| Host calls against a real server: the pool declares a null host, so PowerShell never calls the `PsHost` ([#52](https://github.com/muchiny/psrp-rs/issues/52)) | Planned |
-| CLIXML `<Ref>` round-tripping: the decoder resolves a `<Ref>` to a copy and the encoder writes every object in full, so shared identity is lost | Planned |
+| Concurrent pipelines (`max_runspaces > 1`) on a single pool | Planned |
+| CLIXML `<Ref>` round-tripping: opt-in `ClixmlGraph` preserving shared identity | Planned |
 
 ## Comparison
 
@@ -362,9 +360,9 @@ disconnect/reconnect, once listed here as planned, have shipped. Still open:
 | Language | Rust | Python | C# |
 | Async | native async/await | no | `Task`-based |
 | Typed output | `PsValue` / `PsObject` | dict-based | `PSObject` |
-| All 7 streams | yes | yes | yes |
+| All 7 streams | yes (collected & streaming) | yes | yes |
 | Pipeline builder | yes | yes | yes |
-| Host callbacks | `PsHost` trait (not called by a real server yet, [#52](https://github.com/muchiny/psrp-rs/issues/52)) | `PSHost` class | `PSHost` |
+| Host callbacks | `PsHost` trait + MS-PSRP `HostInfo` | `PSHost` class | `PSHost` |
 | Session-key crypto | RSA + AES (pure Rust) | yes | built-in |
 | SSH transport | `russh` (feature-gated) | no (WSMan only) | built-in |
 | Auth methods | NTLMv2, Basic, Certificate (via winrm-rs); Kerberos with `winrm-rs`'s `kerberos` feature | NTLM, Basic, Kerberos, CredSSP | all |
