@@ -113,10 +113,15 @@ pub mod ssh;
 pub use ssh::{SshAuth, SshConfig, SshPsrpTransport};
 pub mod transport;
 
-pub use clixml::{MAX_NESTING_DEPTH, PsObject, PsValue, RefIdAllocator, parse_clixml, to_clixml};
+pub use clixml::{
+    MAX_NESTING_DEPTH, PsObject, PsValue, RefIdAllocator, parse_clixml, ps_host_info, to_clixml,
+};
 pub use crypto::{ClientSessionKey, SessionKey};
 pub use error::{PsrpError, Result};
-pub use host::{BufferedHost, HostCallKind, HostMethodId, NoInteractionHost, PsHost};
+pub use host::{
+    BufferedHost, ConsoleColor, Coordinates, HostCallKind, HostDefaultData, HostInfo, HostMethodId,
+    NoInteractionHost, PsHost, Size,
+};
 pub use metadata::{CommandMetadata, CommandType, ParameterMetadata};
 pub use pipeline::{Argument, Command, Pipeline, PipelineHandle, PipelineResult, PipelineState};
 pub use records::{

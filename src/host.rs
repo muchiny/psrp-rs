@@ -21,6 +21,215 @@ use async_trait::async_trait;
 use crate::clixml::PsValue;
 use crate::error::{PsrpError, Result};
 
+/// Coordinates in a PowerShell host screen buffer (`System.Management.Automation.Host.Coordinates`,
+/// MS-PSRP §2.2.3.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Coordinates {
+    /// Column index (`0` is the leftmost column).
+    pub x: i32,
+    /// Row index (`0` is the topmost row).
+    pub y: i32,
+}
+
+impl Coordinates {
+    /// Create a new `(x, y)` coordinate pair.
+    #[must_use]
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Width and height of a PowerShell host buffer or window
+/// (`System.Management.Automation.Host.Size`, MS-PSRP §2.2.3.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Size {
+    /// Width in character cells.
+    pub width: i32,
+    /// Height in character cells.
+    pub height: i32,
+}
+
+impl Size {
+    /// Create a new `(width, height)` size.
+    #[must_use]
+    pub const fn new(width: i32, height: i32) -> Self {
+        Self { width, height }
+    }
+}
+
+/// Console colour values matching .NET `System.ConsoleColor`
+/// (MS-PSRP §2.2.3.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleColor {
+    Black,
+    DarkBlue,
+    DarkGreen,
+    DarkCyan,
+    DarkRed,
+    DarkMagenta,
+    DarkYellow,
+    Gray,
+    DarkGray,
+    Blue,
+    Green,
+    Cyan,
+    Red,
+    Magenta,
+    Yellow,
+    White,
+}
+
+impl ConsoleColor {
+    /// Encode as the integer value of .NET `System.ConsoleColor`.
+    #[must_use]
+    pub const fn to_i32(self) -> i32 {
+        match self {
+            Self::Black => 0,
+            Self::DarkBlue => 1,
+            Self::DarkGreen => 2,
+            Self::DarkCyan => 3,
+            Self::DarkRed => 4,
+            Self::DarkMagenta => 5,
+            Self::DarkYellow => 6,
+            Self::Gray => 7,
+            Self::DarkGray => 8,
+            Self::Blue => 9,
+            Self::Green => 10,
+            Self::Cyan => 11,
+            Self::Red => 12,
+            Self::Magenta => 13,
+            Self::Yellow => 14,
+            Self::White => 15,
+        }
+    }
+}
+
+/// Default raw-UI values advertised in `HostInfo._hostDefaultData`
+/// (MS-PSRP §2.2.3.14).
+///
+/// The server caches these values in its `ServerRemoteHostRawUserInterface`
+/// so cmdlets such as `Write-Host`, `Read-Host`, `Out-Host`, and
+/// `Format-Table` can inspect terminal colours and geometry without making
+/// synchronous getter callbacks for every property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDefaultData {
+    /// Default text colour (key `0`).
+    pub foreground_color: ConsoleColor,
+    /// Default background colour (key `1`).
+    pub background_color: ConsoleColor,
+    /// Cursor position in the screen buffer (key `2`).
+    pub cursor_position: Coordinates,
+    /// Top-left position of the viewport window (key `3`).
+    pub window_position: Coordinates,
+    /// Cursor height as a percentage from `1` to `100` (key `4`).
+    pub cursor_size: i32,
+    /// Total screen buffer dimensions (key `5`).
+    pub buffer_size: Size,
+    /// Visible window dimensions (key `6`).
+    pub window_size: Size,
+    /// Maximum window dimensions given the current buffer (key `7`).
+    pub max_window_size: Size,
+    /// Maximum physical window dimensions (key `8`).
+    pub max_physical_window_size: Size,
+    /// Window title text (key `9`).
+    pub window_title: String,
+}
+
+impl Default for HostDefaultData {
+    fn default() -> Self {
+        Self {
+            foreground_color: ConsoleColor::Gray,
+            background_color: ConsoleColor::Black,
+            cursor_position: Coordinates::new(0, 0),
+            window_position: Coordinates::new(0, 0),
+            cursor_size: 25,
+            buffer_size: Size::new(120, 3000),
+            window_size: Size::new(120, 50),
+            max_window_size: Size::new(120, 50),
+            max_physical_window_size: Size::new(120, 50),
+            window_title: String::new(),
+        }
+    }
+}
+
+/// Client host capabilities advertised in `InitRunspacePool` and
+/// `CreatePipeline` messages (MS-PSRP §2.2.3.14).
+///
+/// When [`is_host_null`](Self::is_host_null) is `true` ([`HostInfo::null`]),
+/// PowerShell treats the client as headless and never emits host callbacks.
+/// When `false` ([`HostInfo::interactive`]), PowerShell constructs a
+/// `ServerRemoteHost` and forwards `Write-Host`, `Read-Host`, prompts, and
+/// credential requests to the pool's [`PsHost`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "MS-PSRP §2.2.3.14 defines HostInfo with these four wire booleans"
+)]
+pub struct HostInfo {
+    /// `_isHostNull`: whether the client has no `PSHost`.
+    pub is_host_null: bool,
+    /// `_isHostUINull`: whether the client has no `PSHostUserInterface`.
+    pub is_host_ui_null: bool,
+    /// `_isHostRawUINull`: whether the client has no `PSHostRawUserInterface`.
+    pub is_host_raw_ui_null: bool,
+    /// `_useRunspaceHost`: when `true` in `CreatePipeline`, reuse the
+    /// runspace pool's `HostInfo`.
+    pub use_runspace_host: bool,
+    /// `_hostDefaultData`: cached raw-UI properties (sent when present).
+    pub host_default_data: Option<HostDefaultData>,
+}
+
+impl HostInfo {
+    /// A null host (`_isHostNull = true`, `_isHostUINull = true`,
+    /// `_isHostRawUINull = true`, `_useRunspaceHost = true`, no default data).
+    ///
+    /// Matches [`crate::clixml::ps_host_info_null`] and keeps PowerShell from
+    /// issuing host callbacks.
+    #[must_use]
+    pub const fn null() -> Self {
+        Self {
+            is_host_null: true,
+            is_host_ui_null: true,
+            is_host_raw_ui_null: true,
+            use_runspace_host: true,
+            host_default_data: None,
+        }
+    }
+
+    /// A full host advertising UI and RawUI support with sensible terminal
+    /// defaults (`_isHostNull = false`, `_isHostUINull = false`,
+    /// `_isHostRawUINull = false`, `_useRunspaceHost = false`,
+    /// `_hostDefaultData = Some(HostDefaultData::default())`).
+    #[must_use]
+    pub fn interactive() -> Self {
+        Self::with_default_data(HostDefaultData::default())
+    }
+
+    /// A full host with custom [`HostDefaultData`].
+    #[must_use]
+    pub fn with_default_data(data: HostDefaultData) -> Self {
+        Self {
+            is_host_null: false,
+            is_host_ui_null: false,
+            is_host_raw_ui_null: false,
+            use_runspace_host: false,
+            host_default_data: Some(data),
+        }
+    }
+
+    /// True if this `HostInfo` advertises no host (`_isHostNull == true`).
+    #[must_use]
+    pub const fn is_null(&self) -> bool {
+        self.is_host_null
+    }
+}
+
+impl Default for HostInfo {
+    fn default() -> Self {
+        Self::null()
+    }
+}
+
 /// Reason passed to [`PsHost::rejection_for`] when the default host
 /// rejects an interactive call. Callers can match on it to produce
 /// user-friendly diagnostics.
@@ -110,6 +319,17 @@ pub trait PsHost: Send + Sync {
             "this host does not support {kind:?} — implement PsHost to handle it"
         ))
     }
+
+    /// Host capabilities advertised to the server in `InitRunspacePool` and
+    /// `CreatePipeline` (MS-PSRP §2.2.3.14).
+    ///
+    /// Defaults to [`HostInfo::interactive`], so any custom [`PsHost`] (or
+    /// [`BufferedHost`]) receives real `Write-Host`, `Read-Host`, and prompt
+    /// callbacks from PowerShell. [`NoInteractionHost`] overrides this to
+    /// [`HostInfo::null`].
+    fn host_info(&self) -> HostInfo {
+        HostInfo::interactive()
+    }
 }
 
 /// A host that rejects every interactive call with an error and silently
@@ -119,7 +339,11 @@ pub trait PsHost: Send + Sync {
 pub struct NoInteractionHost;
 
 #[async_trait]
-impl PsHost for NoInteractionHost {}
+impl PsHost for NoInteractionHost {
+    fn host_info(&self) -> HostInfo {
+        HostInfo::null()
+    }
+}
 
 /// A host that captures every write into shared buffers and rejects
 /// every interactive read. Useful in tests.
@@ -1195,6 +1419,61 @@ mod tests {
             HostCallKind::Other(7),
         ] {
             let _ = format!("{k:?}");
+        }
+    }
+
+    #[test]
+    fn host_info_defaults_and_console_colors() {
+        let null = HostInfo::default();
+        assert_eq!(null, HostInfo::null());
+        assert!(null.is_null());
+        assert!(null.is_host_null);
+        assert!(null.is_host_ui_null);
+        assert!(null.is_host_raw_ui_null);
+        assert!(null.use_runspace_host);
+        assert!(null.host_default_data.is_none());
+
+        let interactive = HostInfo::interactive();
+        assert!(!interactive.is_null());
+        assert!(!interactive.is_host_null);
+        assert!(!interactive.is_host_ui_null);
+        assert!(!interactive.is_host_raw_ui_null);
+        assert!(!interactive.use_runspace_host);
+        let data = interactive.host_default_data.as_ref().unwrap();
+        assert_eq!(data.foreground_color, ConsoleColor::Gray);
+        assert_eq!(data.background_color, ConsoleColor::Black);
+        assert_eq!(data.cursor_position, Coordinates::new(0, 0));
+        assert_eq!(data.window_position, Coordinates::new(0, 0));
+        assert_eq!(data.cursor_size, 25);
+        assert_eq!(data.buffer_size, Size::new(120, 3000));
+        assert_eq!(data.window_size, Size::new(120, 50));
+        assert_eq!(data.max_window_size, Size::new(120, 50));
+        assert_eq!(data.max_physical_window_size, Size::new(120, 50));
+        assert_eq!(data.window_title, "");
+
+        assert_eq!(NoInteractionHost.host_info(), HostInfo::null());
+        assert_eq!(BufferedHost::new().host_info(), HostInfo::interactive());
+
+        let colors = [
+            (ConsoleColor::Black, 0),
+            (ConsoleColor::DarkBlue, 1),
+            (ConsoleColor::DarkGreen, 2),
+            (ConsoleColor::DarkCyan, 3),
+            (ConsoleColor::DarkRed, 4),
+            (ConsoleColor::DarkMagenta, 5),
+            (ConsoleColor::DarkYellow, 6),
+            (ConsoleColor::Gray, 7),
+            (ConsoleColor::DarkGray, 8),
+            (ConsoleColor::Blue, 9),
+            (ConsoleColor::Green, 10),
+            (ConsoleColor::Cyan, 11),
+            (ConsoleColor::Red, 12),
+            (ConsoleColor::Magenta, 13),
+            (ConsoleColor::Yellow, 14),
+            (ConsoleColor::White, 15),
+        ];
+        for (color, expected) in colors {
+            assert_eq!(color.to_i32(), expected);
         }
     }
 }

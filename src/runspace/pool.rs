@@ -10,7 +10,7 @@ use crate::clixml::decode::{DEFAULT_MAX_DECODED_SIZE, DecodeBudget, parse_clixml
 use crate::clixml::{PsObject, PsValue, to_clixml};
 use crate::error::{PsrpError, Result};
 use crate::fragment::{DEFAULT_MAX_MESSAGE_SIZE, Reassembler, encode_message};
-use crate::host::{HostMethodId, NoInteractionHost, PsHost, dispatch_host_call};
+use crate::host::{HostInfo, HostMethodId, NoInteractionHost, PsHost, dispatch_host_call};
 use crate::message::{Destination, MessageType, PsrpMessage};
 use crate::transport::PsrpTransport;
 
@@ -130,6 +130,7 @@ pub struct RunspacePool<T: PsrpTransport> {
     next_object_id: u64,
     closed: bool,
     host: Arc<dyn PsHost>,
+    host_info: HostInfo,
     session_key: Option<crate::crypto::SessionKey>,
     /// The RSA key pair of a session-key exchange whose `PublicKey` is sent
     /// and whose `EncryptedSessionKey` is awaited. Single use.
@@ -198,13 +199,19 @@ impl<T: PsrpTransport> RunspacePool<T> {
     }
 
     /// Open a runspace pool with an explicit [`PsHost`].
+    ///
+    /// Advertises [`PsHost::host_info`] in `InitRunspacePool` and every
+    /// `CreatePipeline` message so PowerShell routes host callbacks
+    /// (`Write-Host`, `Read-Host`, prompts) to `host`.
     pub async fn open_with_options_and_host(
         transport: T,
         min_runspaces: i32,
         max_runspaces: i32,
         host: Arc<dyn PsHost>,
     ) -> Result<Self> {
-        let machine = RunspacePoolStateMachine::new(Uuid::new_v4(), min_runspaces, max_runspaces)?;
+        let host_info = host.host_info();
+        let machine = RunspacePoolStateMachine::new(Uuid::new_v4(), min_runspaces, max_runspaces)?
+            .with_host_info(host_info.clone());
         let mut pool = Self {
             transport,
             reassembler: Reassembler::new(),
@@ -212,6 +219,7 @@ impl<T: PsrpTransport> RunspacePool<T> {
             next_object_id: 1,
             closed: false,
             host,
+            host_info,
             session_key: None,
             pending_client_key: None,
             deferred_host_responses: Vec::new(),
@@ -258,8 +266,24 @@ impl<T: PsrpTransport> RunspacePool<T> {
         min_runspaces: i32,
         max_runspaces: i32,
     ) -> Result<(Uuid, Vec<u8>)> {
+        Self::build_creation_fragments_with_host_info(
+            min_runspaces,
+            max_runspaces,
+            &HostInfo::null(),
+        )
+    }
+
+    /// Like [`build_creation_fragments`](Self::build_creation_fragments),
+    /// advertising an explicit [`HostInfo`] in `InitRunspacePool`
+    /// (MS-PSRP §2.2.3.14).
+    pub fn build_creation_fragments_with_host_info(
+        min_runspaces: i32,
+        max_runspaces: i32,
+        host_info: &HostInfo,
+    ) -> Result<(Uuid, Vec<u8>)> {
         let mut machine =
-            RunspacePoolStateMachine::new(Uuid::new_v4(), min_runspaces, max_runspaces)?;
+            RunspacePoolStateMachine::new(Uuid::new_v4(), min_runspaces, max_runspaces)?
+                .with_host_info(host_info.clone());
         let actions = machine.open();
         let rpid = machine.rpid();
         let mut next_oid = 1u64;
@@ -313,7 +337,9 @@ impl<T: PsrpTransport> RunspacePool<T> {
     ) -> Result<Self> {
         // Build a machine in NegotiationSent state — the open()
         // actions were already embedded in the WS-Man creationXml.
-        let mut machine = RunspacePoolStateMachine::new(rpid, min_runspaces, max_runspaces)?;
+        let host_info = host.host_info();
+        let mut machine = RunspacePoolStateMachine::new(rpid, min_runspaces, max_runspaces)?
+            .with_host_info(host_info.clone());
         // Manually advance past BeforeOpen → NegotiationSent.
         let _ = machine.open(); // produces actions we won't send (already sent)
         let pool = Self {
@@ -323,6 +349,7 @@ impl<T: PsrpTransport> RunspacePool<T> {
             next_object_id: 3, // 1 = SessionCapability, 2 = InitRunspacePool
             closed: false,
             host,
+            host_info,
             session_key: None,
             pending_client_key: None,
             deferred_host_responses: Vec::new(),
@@ -332,6 +359,12 @@ impl<T: PsrpTransport> RunspacePool<T> {
             transport_failing: false,
         };
         pool.finish_open(Vec::new()).await
+    }
+
+    /// Host capabilities advertised by this pool (MS-PSRP §2.2.3.14).
+    #[must_use]
+    pub fn host_info(&self) -> &HostInfo {
+        &self.host_info
     }
 
     /// Current state.
@@ -429,6 +462,7 @@ impl<T: PsrpTransport> RunspacePool<T> {
             min_runspaces: self.machine.min_runspaces(),
             max_runspaces: self.machine.max_runspaces(),
             host: self.host.clone(),
+            host_info: self.host_info.clone(),
             session_key: self.session_key.clone(),
             limits: self.limits,
         })
@@ -1017,6 +1051,7 @@ pub struct DisconnectedPool {
     min_runspaces: i32,
     max_runspaces: i32,
     host: Arc<dyn PsHost>,
+    host_info: HostInfo,
     session_key: Option<crate::crypto::SessionKey>,
     limits: ReceiveLimits,
 }
@@ -1065,7 +1100,8 @@ impl DisconnectedPool {
     )]
     pub async fn reconnect<T: PsrpTransport>(self, transport: T) -> Result<RunspacePool<T>> {
         let mut machine =
-            RunspacePoolStateMachine::new(self.rpid, self.min_runspaces, self.max_runspaces)?;
+            RunspacePoolStateMachine::new(self.rpid, self.min_runspaces, self.max_runspaces)?
+                .with_host_info(self.host_info.clone());
         // Existing-client reconnect: the transport has already issued the
         // WSMan Reconnect, and the reused SessionId keeps the server-side
         // runspace Opened. `connect` therefore emits no PSRP message and
@@ -1082,6 +1118,7 @@ impl DisconnectedPool {
             next_object_id: 1,
             closed: false,
             host: self.host,
+            host_info: self.host_info,
             session_key: self.session_key,
             pending_client_key: None,
             deferred_host_responses: Vec::new(),
@@ -2936,6 +2973,111 @@ mod tests {
             ),
             "{err:?}"
         );
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn custom_host_advertises_non_null_host_info_in_init_and_pipeline() {
+        let t = MockTransport::new();
+        let host = crate::host::BufferedHost::new();
+        let mut pool = opened_pool_with_host(&t, Arc::new(host)).await;
+        assert!(!pool.host_info().is_null());
+
+        let rpid = pool.id();
+        let pid = Uuid::new_v4();
+        t.push_incoming(wire(
+            2,
+            &PsrpMessage {
+                destination: Destination::Client,
+                message_type: MessageType::PipelineState,
+                rpid,
+                pid,
+                data: to_clixml(&PsValue::Object(PsObject::new().with(
+                    "PipelineState",
+                    PsValue::I32(crate::pipeline::PipelineState::Completed as i32),
+                ))),
+            }
+            .encode(),
+        ));
+        crate::pipeline::Pipeline::new("Write-Host 'hi'")
+            .__with_forced_pid_for_test(pid)
+            .run(&mut pool)
+            .await
+            .unwrap();
+
+        let sent = t.sent();
+        assert_eq!(sent.len(), 3); // SessionCapability, InitRunspacePool, CreatePipeline
+        let decode_body = |frame: &[u8]| {
+            let mut r = Reassembler::new();
+            let payloads = r.feed(frame).unwrap();
+            PsrpMessage::decode(&payloads[0]).unwrap().data
+        };
+        let init_body = decode_body(&sent[1]);
+        assert!(
+            init_body.contains("<B N=\"_isHostNull\">false</B>"),
+            "{init_body}"
+        );
+        assert!(init_body.contains("N=\"_hostDefaultData\""), "{init_body}");
+
+        let pipe_body = decode_body(&sent[2]);
+        assert!(
+            pipe_body.contains("<B N=\"_isHostNull\">false</B>"),
+            "{pipe_body}"
+        );
+        assert!(pipe_body.contains("N=\"_hostDefaultData\""), "{pipe_body}");
+
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn default_pool_keeps_null_host_info_for_zero_regression() {
+        let t = MockTransport::new();
+        t.push_incoming(wire(1, &state_message_bytes(RunspacePoolState::Opened)));
+        let mut pool = RunspacePool::open_with_transport(t.clone()).await.unwrap();
+        assert!(pool.host_info().is_null());
+
+        let rpid = pool.id();
+        let pid = Uuid::new_v4();
+        t.push_incoming(wire(
+            2,
+            &PsrpMessage {
+                destination: Destination::Client,
+                message_type: MessageType::PipelineState,
+                rpid,
+                pid,
+                data: to_clixml(&PsValue::Object(PsObject::new().with(
+                    "PipelineState",
+                    PsValue::I32(crate::pipeline::PipelineState::Completed as i32),
+                ))),
+            }
+            .encode(),
+        ));
+        crate::pipeline::Pipeline::new("1 + 1")
+            .__with_forced_pid_for_test(pid)
+            .run(&mut pool)
+            .await
+            .unwrap();
+
+        let sent = t.sent();
+        let decode_body = |frame: &[u8]| {
+            let mut r = Reassembler::new();
+            let payloads = r.feed(frame).unwrap();
+            PsrpMessage::decode(&payloads[0]).unwrap().data
+        };
+        let init_body = decode_body(&sent[1]);
+        assert!(
+            init_body.contains("<B N=\"_isHostNull\">true</B>"),
+            "{init_body}"
+        );
+        assert!(!init_body.contains("_hostDefaultData"), "{init_body}");
+
+        let pipe_body = decode_body(&sent[2]);
+        assert!(
+            pipe_body.contains("<B N=\"_isHostNull\">true</B>"),
+            "{pipe_body}"
+        );
+        assert!(!pipe_body.contains("_hostDefaultData"), "{pipe_body}");
+
         let _ = pool.close().await;
     }
 }

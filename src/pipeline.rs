@@ -7,6 +7,7 @@ use crate::clixml::PsObject;
 use crate::clixml::PsValue;
 use crate::clixml::decode::{DecodeBudget, parse_clixml_transient, parse_clixml_within};
 use crate::error::{MAX_SERVER_MESSAGE_CHARS, PsrpError, Result, escape_remote_text};
+use crate::host::HostInfo;
 use crate::message::{MessageType, PsrpMessage};
 use crate::records::{
     ErrorRecord, FromPsObject, InformationRecord, ProgressRecord, TraceRecord, WarningRecord,
@@ -364,7 +365,7 @@ impl Pipeline {
         }
         let pid = self.allocate_pid();
         let rpid = pool.id();
-        let body = self.create_pipeline_xml();
+        let body = self.create_pipeline_xml(pool.host_info());
         pool.send_pipeline_message(MessageType::CreatePipeline, pid, body)
             .await?;
         Ok(PipelineHandle {
@@ -403,14 +404,14 @@ impl Pipeline {
         }
         let pid = self.allocate_pid();
         let rpid = pool.id();
-        let body = self.create_pipeline_xml();
+        let body = self.create_pipeline_xml(pool.host_info());
         pool.send_pipeline_message(MessageType::CreatePipeline, pid, body)
             .await?;
 
         drain_pipeline(pool, pid, rpid, cancel).await
     }
 
-    fn create_pipeline_xml(&self) -> String {
+    fn create_pipeline_xml(&self, host_info: &HostInfo) -> String {
         use crate::clixml::encode::{
             PipelineArgSpec, PipelineCommandSpec, build_create_pipeline_xml,
         };
@@ -438,6 +439,7 @@ impl Pipeline {
             self.no_input,
             self.add_to_history,
             self.add_invocation_info,
+            host_info,
             &specs,
         )
     }
@@ -445,7 +447,7 @@ impl Pipeline {
     /// Build the outer `CreatePipeline` XML that wraps the command list.
     #[cfg(test)]
     fn __create_pipeline_xml_for_test(&self) -> String {
-        self.create_pipeline_xml()
+        self.create_pipeline_xml(&HostInfo::null())
     }
 }
 

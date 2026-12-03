@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::clixml::decode::{DecodeBudget, parse_clixml_transient};
 use crate::clixml::{PsObject, PsValue, to_clixml};
 use crate::error::{MAX_SERVER_MESSAGE_CHARS, PsrpError, Result, escape_remote_text};
+use crate::host::HostInfo;
 use crate::message::{MessageType, PsrpMessage};
 use crate::records::{ErrorRecord, FromPsObject};
 
@@ -86,6 +87,7 @@ pub struct RunspacePoolStateMachine {
     rpid: Uuid,
     min_runspaces: i32,
     max_runspaces: i32,
+    host_info: HostInfo,
 }
 
 impl RunspacePoolStateMachine {
@@ -101,7 +103,24 @@ impl RunspacePoolStateMachine {
             rpid,
             min_runspaces,
             max_runspaces,
+            host_info: HostInfo::null(),
         })
+    }
+
+    /// Attach a [`HostInfo`] to advertise in `InitRunspacePool`
+    /// (MS-PSRP §2.2.3.14).
+    ///
+    /// Defaults to [`HostInfo::null`] when not set.
+    #[must_use]
+    pub fn with_host_info(mut self, host_info: HostInfo) -> Self {
+        self.host_info = host_info;
+        self
+    }
+
+    /// Configured [`HostInfo`] advertised in `InitRunspacePool`.
+    #[must_use]
+    pub fn host_info(&self) -> &HostInfo {
+        &self.host_info
     }
 
     /// Current lifecycle state.
@@ -153,7 +172,11 @@ impl RunspacePoolStateMachine {
             },
             Action::SendMessage {
                 message_type: MessageType::InitRunspacePool,
-                body: init_runspace_pool_xml(self.min_runspaces, self.max_runspaces),
+                body: init_runspace_pool_xml_with_host_info(
+                    self.min_runspaces,
+                    self.max_runspaces,
+                    &self.host_info,
+                ),
             },
         ];
         self.state = RunspacePoolState::NegotiationSent;
@@ -360,7 +383,16 @@ pub(crate) fn session_capability_xml() -> String {
     to_clixml(&obj)
 }
 
+#[cfg(test)]
 pub(crate) fn init_runspace_pool_xml(min: i32, max: i32) -> String {
+    init_runspace_pool_xml_with_host_info(min, max, &HostInfo::null())
+}
+
+pub(crate) fn init_runspace_pool_xml_with_host_info(
+    min: i32,
+    max: i32,
+    host_info: &HostInfo,
+) -> String {
     // PSRP §2.2.2.2 — InitRunspacePool requires the following member set:
     //   MinRunspaces (I32), MaxRunspaces (I32),
     //   PSThreadOptions (enum), ApartmentState (enum),
@@ -369,7 +401,7 @@ pub(crate) fn init_runspace_pool_xml(min: i32, max: i32) -> String {
     // Strict server-side deserialisers reject messages that omit any
     // of these. We emit each enum with its full .NET type hierarchy via
     // `crate::clixml::encode::ps_enum`.
-    use crate::clixml::encode::{ps_enum, ps_host_info_null};
+    use crate::clixml::encode::{ps_enum, ps_host_info};
 
     let obj = PsValue::Object(
         PsObject::new()
@@ -391,7 +423,7 @@ pub(crate) fn init_runspace_pool_xml(min: i32, max: i32) -> String {
                     2,
                 ),
             )
-            .with("HostInfo", ps_host_info_null())
+            .with("HostInfo", ps_host_info(host_info))
             .with("ApplicationArguments", PsValue::Null),
     );
     to_clixml(&obj)
@@ -935,5 +967,29 @@ mod tests {
             RunspacePoolState::Closed,
             RunspacePoolState::Broken
         ));
+    }
+
+    #[test]
+    fn open_with_interactive_host_info_emits_host_default_data() {
+        let mut m = RunspacePoolStateMachine::new(Uuid::nil(), 1, 1)
+            .unwrap()
+            .with_host_info(HostInfo::interactive());
+        assert!(!m.host_info().is_null());
+        let actions = m.open();
+        assert_eq!(actions.len(), 2);
+        let Action::SendMessage { message_type, body } = &actions[1];
+        assert_eq!(*message_type, MessageType::InitRunspacePool);
+        assert!(body.contains("<B N=\"_isHostNull\">false</B>"), "{body}");
+        assert!(body.contains("N=\"_hostDefaultData\""), "{body}");
+    }
+
+    #[test]
+    fn open_with_default_host_info_keeps_null_host() {
+        let mut m = RunspacePoolStateMachine::new(Uuid::nil(), 1, 1).unwrap();
+        assert!(m.host_info().is_null());
+        let actions = m.open();
+        let Action::SendMessage { body, .. } = &actions[1];
+        assert!(body.contains("<B N=\"_isHostNull\">true</B>"), "{body}");
+        assert!(!body.contains("_hostDefaultData"), "{body}");
     }
 }

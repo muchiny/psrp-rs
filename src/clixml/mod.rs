@@ -18,7 +18,7 @@ pub(crate) mod decode;
 pub(crate) mod encode;
 
 pub use decode::{DEFAULT_MAX_DECODED_SIZE, MAX_NESTING_DEPTH, parse_clixml};
-pub use encode::{RefIdAllocator, escape, ps_enum, ps_host_info_null, to_clixml};
+pub use encode::{RefIdAllocator, escape, ps_enum, ps_host_info, ps_host_info_null, to_clixml};
 
 use indexmap::IndexMap;
 use uuid::Uuid;

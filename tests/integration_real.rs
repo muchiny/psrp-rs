@@ -954,3 +954,66 @@ async fn live_ssh_server_exit_is_an_error() {
     .expect("run_script must not hang when the server exits");
     assert!(res.is_err(), "expected an error, got {res:?}");
 }
+
+/// Real `PsHost` callbacks against a live PowerShell server (#52):
+/// `Write-Host` reaches `PsHost::write_line` / `write`, and `Read-Host`
+/// reaches `PsHost::read_line` and returns the answer to the remote script.
+#[tokio::test]
+#[ignore = "requires PSRP_INTEGRATION_HOST"]
+async fn live_host_write_host_and_read_host() {
+    use std::sync::{Arc, Mutex};
+
+    struct LiveTestHost {
+        written: Mutex<Vec<String>>,
+        reply: String,
+    }
+
+    #[async_trait::async_trait]
+    impl psrp_rs::PsHost for LiveTestHost {
+        async fn write_line(&self, text: &str) {
+            self.written.lock().unwrap().push(text.to_string());
+        }
+
+        async fn write(&self, text: &str) {
+            self.written.lock().unwrap().push(text.to_string());
+        }
+
+        async fn read_line(&self) -> psrp_rs::Result<String> {
+            Ok(self.reply.clone())
+        }
+    }
+
+    let Some(cfg) = LiveConfig::from_env() else {
+        return;
+    };
+    let client = build_client(&cfg);
+    let host = Arc::new(LiveTestHost {
+        written: Mutex::new(Vec::new()),
+        reply: "from-rust-host".to_string(),
+    });
+    let host_info = psrp_rs::PsHost::host_info(host.as_ref());
+    let (rpid, creation) =
+        RunspacePool::<WinrmPsrpTransport<'_>>::build_creation_fragments_with_host_info(
+            1, 1, &host_info,
+        )
+        .expect("build creation fragments");
+    let transport = WinrmPsrpTransport::open(&client, &cfg.host, &creation)
+        .await
+        .expect("open transport");
+    let mut pool = RunspacePool::open_from_transport_with_host(transport, rpid, 1, 1, host.clone())
+        .await
+        .expect("open runspace pool");
+
+    let out = pool
+        .run_script("Write-Host 'hello-from-server'; $v = Read-Host 'prompt'; \"got:$v\"")
+        .await
+        .expect("run_script with host callbacks");
+    assert_eq!(out, vec![PsValue::String("got:from-rust-host".into())]);
+    let joined = host.written.lock().unwrap().join("");
+    assert!(
+        joined.contains("hello-from-server"),
+        "expected Write-Host text in host buffer, got {joined:?}"
+    );
+
+    let _ = pool.close().await;
+}

@@ -289,13 +289,99 @@ pub fn ps_enum(enum_type: &str, value_name: &str, integer_value: i32) -> PsValue
 /// doesn't try to call back into us during the handshake.
 #[must_use]
 pub fn ps_host_info_null() -> PsValue {
-    PsValue::Object(
-        PsObject::new()
-            .with("_isHostNull", PsValue::Bool(true))
-            .with("_isHostUINull", PsValue::Bool(true))
-            .with("_isHostRawUINull", PsValue::Bool(true))
-            .with("_useRunspaceHost", PsValue::Bool(true)),
-    )
+    ps_host_info(&crate::host::HostInfo::null())
+}
+
+/// Build a CLIXML `HostInfo` object conforming to MS-PSRP §2.2.3.14.
+///
+/// When `info` has [`host_default_data`](crate::host::HostInfo::host_default_data)
+/// set, emits `_hostDefaultData` with the `data` `System.Collections.Hashtable`
+/// mapping keys `0..=9` (`ForegroundColor`, `BackgroundColor`,
+/// `CursorPosition`, `WindowPosition`, `CursorSize`, `BufferSize`,
+/// `WindowSize`, `MaxWindowSize`, `MaxPhysicalWindowSize`, `WindowTitle`) to
+/// typed `{ T, V }` entries as expected by PowerShell's `RemoteHostEncoder`.
+#[must_use]
+pub fn ps_host_info(info: &crate::host::HostInfo) -> PsValue {
+    let mut obj = PsObject::new()
+        .with("_isHostNull", PsValue::Bool(info.is_host_null))
+        .with("_isHostUINull", PsValue::Bool(info.is_host_ui_null))
+        .with("_isHostRawUINull", PsValue::Bool(info.is_host_raw_ui_null))
+        .with("_useRunspaceHost", PsValue::Bool(info.use_runspace_host));
+
+    if let Some(default_data) = &info.host_default_data {
+        let typed = |type_name: &str, value: PsValue| -> PsValue {
+            PsValue::Object(
+                PsObject::new()
+                    .with("T", PsValue::String(type_name.to_string()))
+                    .with("V", value),
+            )
+        };
+        let coords = |c: crate::host::Coordinates| -> PsValue {
+            typed(
+                "System.Management.Automation.Host.Coordinates",
+                PsValue::Object(
+                    PsObject::new()
+                        .with("x", PsValue::I32(c.x))
+                        .with("y", PsValue::I32(c.y)),
+                ),
+            )
+        };
+        let size = |s: crate::host::Size| -> PsValue {
+            typed(
+                "System.Management.Automation.Host.Size",
+                PsValue::Object(
+                    PsObject::new()
+                        .with("width", PsValue::I32(s.width))
+                        .with("height", PsValue::I32(s.height)),
+                ),
+            )
+        };
+
+        let entries = vec![
+            (
+                PsValue::I32(0),
+                typed(
+                    "System.ConsoleColor",
+                    PsValue::I32(default_data.foreground_color.to_i32()),
+                ),
+            ),
+            (
+                PsValue::I32(1),
+                typed(
+                    "System.ConsoleColor",
+                    PsValue::I32(default_data.background_color.to_i32()),
+                ),
+            ),
+            (PsValue::I32(2), coords(default_data.cursor_position)),
+            (PsValue::I32(3), coords(default_data.window_position)),
+            (
+                PsValue::I32(4),
+                typed("System.Int32", PsValue::I32(default_data.cursor_size)),
+            ),
+            (PsValue::I32(5), size(default_data.buffer_size)),
+            (PsValue::I32(6), size(default_data.window_size)),
+            (PsValue::I32(7), size(default_data.max_window_size)),
+            (PsValue::I32(8), size(default_data.max_physical_window_size)),
+            (
+                PsValue::I32(9),
+                typed(
+                    "System.String",
+                    PsValue::String(default_data.window_title.clone()),
+                ),
+            ),
+        ];
+
+        let mut data_table =
+            PsObject::new().with_type_names(["System.Collections.Hashtable", "System.Object"]);
+        data_table
+            .properties
+            .insert("_value".into(), PsValue::Dict(entries));
+
+        let default_data_obj = PsObject::new().with("data", PsValue::Object(data_table));
+        obj = obj.with("_hostDefaultData", PsValue::Object(default_data_obj));
+    }
+
+    PsValue::Object(obj)
 }
 
 /// Escape a string for XML **text** content.
@@ -482,6 +568,7 @@ pub(crate) fn build_create_pipeline_xml(
     no_input: bool,
     add_to_history: bool,
     add_invocation_info: bool,
+    host_info: &crate::host::HostInfo,
     commands: &[PipelineCommandSpec<'_>],
 ) -> String {
     let a = RefIdAllocator::new();
@@ -528,7 +615,7 @@ pub(crate) fn build_create_pipeline_xml(
     );
 
     // ── ROOT: HostInfo ──────────────────────────────────────────────
-    write_value_with(&mut o, &ps_host_info_null(), Some("HostInfo"), &a);
+    write_value_with(&mut o, &ps_host_info(host_info), Some("HostInfo"), &a);
 
     // ── ROOT: PowerShell sub-object ─────────────────────────────────
     open_obj(&mut o, Some("PowerShell"), &a);
@@ -900,6 +987,7 @@ mod tests {
             true,
             false,
             false,
+            &crate::host::HostInfo::null(),
             &[PipelineCommandSpec {
                 name: &cr,
                 is_script: true,
@@ -1187,6 +1275,7 @@ mod tests {
             true,
             false,
             true,
+            &crate::host::HostInfo::null(),
             &[PipelineCommandSpec {
                 name: "1+1",
                 is_script: true,
@@ -1215,6 +1304,7 @@ mod tests {
             true,
             false,
             false,
+            &crate::host::HostInfo::null(),
             &[PipelineCommandSpec {
                 name: "Get-Process",
                 is_script: false,
@@ -1241,6 +1331,7 @@ mod tests {
             true,
             false,
             true,
+            &crate::host::HostInfo::null(),
             &[
                 PipelineCommandSpec {
                     name: "Get-Process",
@@ -1273,6 +1364,7 @@ mod tests {
             true,
             false,
             false,
+            &crate::host::HostInfo::null(),
             &[PipelineCommandSpec {
                 name: "Get-Process",
                 is_script: false,
@@ -1299,6 +1391,7 @@ mod tests {
             true,
             false,
             false,
+            &crate::host::HostInfo::null(),
             &[PipelineCommandSpec {
                 name: "Get-Process",
                 is_script: false,
@@ -1310,5 +1403,100 @@ mod tests {
         );
         assert!(xml.contains("<Nil N=\"N\"/>"));
         assert!(xml.contains("<S N=\"V\">svchost</S>"));
+    }
+
+    #[test]
+    fn ps_host_info_null_matches_default_null_host() {
+        let null_val = ps_host_info_null();
+        assert_eq!(null_val, ps_host_info(&crate::host::HostInfo::null()));
+        let xml = to_clixml(&null_val);
+        assert!(xml.contains("<B N=\"_isHostNull\">true</B>"));
+        assert!(xml.contains("<B N=\"_isHostUINull\">true</B>"));
+        assert!(xml.contains("<B N=\"_isHostRawUINull\">true</B>"));
+        assert!(xml.contains("<B N=\"_useRunspaceHost\">true</B>"));
+        assert!(!xml.contains("_hostDefaultData"));
+    }
+
+    #[test]
+    fn ps_host_info_interactive_encodes_ms_psrp_2_2_3_14_shape() {
+        use super::super::parse_clixml;
+        use crate::host::{ConsoleColor, Coordinates, HostDefaultData, HostInfo, Size};
+
+        let info = HostInfo::with_default_data(HostDefaultData {
+            foreground_color: ConsoleColor::White,
+            background_color: ConsoleColor::DarkBlue,
+            cursor_position: Coordinates::new(3, 4),
+            window_position: Coordinates::new(1, 2),
+            cursor_size: 50,
+            buffer_size: Size::new(100, 2000),
+            window_size: Size::new(100, 40),
+            max_window_size: Size::new(100, 60),
+            max_physical_window_size: Size::new(160, 80),
+            window_title: "psrp-rs".into(),
+        });
+        let val = ps_host_info(&info);
+        let xml = to_clixml(&val);
+
+        assert!(xml.contains("<B N=\"_isHostNull\">false</B>"), "{xml}");
+        assert!(xml.contains("<B N=\"_isHostUINull\">false</B>"), "{xml}");
+        assert!(xml.contains("<B N=\"_isHostRawUINull\">false</B>"), "{xml}");
+        assert!(xml.contains("<B N=\"_useRunspaceHost\">false</B>"), "{xml}");
+        assert!(xml.contains("N=\"_hostDefaultData\""), "{xml}");
+        assert!(xml.contains("<T>System.Collections.Hashtable</T>"), "{xml}");
+        assert!(xml.contains("<S N=\"T\">System.ConsoleColor</S>"), "{xml}");
+        assert!(
+            xml.contains("<S N=\"T\">System.Management.Automation.Host.Coordinates</S>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<S N=\"T\">System.Management.Automation.Host.Size</S>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<S N=\"T\">System.Int32</S>"), "{xml}");
+        assert!(xml.contains("<S N=\"T\">System.String</S>"), "{xml}");
+        assert!(xml.contains("<S N=\"V\">psrp-rs</S>"), "{xml}");
+
+        // Must round-trip cleanly through our own CLIXML decoder with all 10 keys.
+        let decoded = parse_clixml(&xml).expect("decodes");
+        assert_eq!(decoded.len(), 1);
+        let root = decoded[0].properties().expect("root object");
+        assert_eq!(root.get("_isHostNull"), Some(&PsValue::Bool(false)));
+        let default_data = root
+            .get("_hostDefaultData")
+            .and_then(PsValue::properties)
+            .expect("_hostDefaultData");
+        let data_obj = default_data
+            .get("data")
+            .and_then(PsValue::properties)
+            .expect("data hashtable");
+        let Some(PsValue::Dict(entries)) = data_obj.get("_value") else {
+            panic!("expected Dict under data._value, got {data_obj:?}");
+        };
+        assert_eq!(entries.len(), 10);
+        for (idx, (k, v)) in entries.iter().enumerate() {
+            assert_eq!(k.as_i32(), Some(idx as i32));
+            let entry = v.properties().expect("T/V wrapper");
+            assert!(entry.get("T").and_then(PsValue::as_str).is_some());
+            assert!(entry.get("V").is_some());
+        }
+    }
+
+    #[test]
+    fn pipeline_xml_with_interactive_host_emits_host_default_data() {
+        let info = crate::host::HostInfo::interactive();
+        let xml = build_create_pipeline_xml(
+            true,
+            false,
+            true,
+            &info,
+            &[PipelineCommandSpec {
+                name: "Write-Host 'hi'",
+                is_script: true,
+                merge_errors_to_output: false,
+                args: vec![],
+            }],
+        );
+        assert!(xml.contains("<B N=\"_isHostNull\">false</B>"), "{xml}");
+        assert!(xml.contains("N=\"_hostDefaultData\""), "{xml}");
     }
 }
