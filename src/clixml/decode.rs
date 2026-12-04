@@ -81,7 +81,6 @@ impl DecodeBudget {
     }
 
     /// What the documents decoded so far were charged.
-    #[cfg(test)]
     pub(crate) fn used(&self) -> usize {
         usize::try_from(self.used).unwrap_or(usize::MAX)
     }

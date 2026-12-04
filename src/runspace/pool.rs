@@ -7,7 +7,9 @@ use std::sync::Arc;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
-use crate::clixml::decode::{DEFAULT_MAX_DECODED_SIZE, DecodeBudget, parse_clixml_transient};
+use crate::clixml::decode::{
+    DEFAULT_MAX_DECODED_SIZE, DecodeBudget, parse_clixml_transient, parse_clixml_within,
+};
 use crate::clixml::{PsObject, PsValue, to_clixml};
 use crate::error::{PsrpError, Result};
 use crate::fragment::{DEFAULT_MAX_MESSAGE_SIZE, Reassembler, encode_message};
@@ -1069,7 +1071,7 @@ impl<T: PsrpTransport> RunspacePool<T> {
     }
 
     async fn handle_host_call(&mut self, msg: &PsrpMessage) -> Result<()> {
-        let (ci, mi_raw, mi, mp) = self.parse_host_call(msg)?;
+        let (ci, mi_raw, mi, mp, _decoded_bytes) = self.parse_host_call(msg)?;
         let result = dispatch_host_call(self.host.as_ref(), mi, &mp).await;
         let response_type = match msg.message_type {
             MessageType::RunspacePoolHostCall => MessageType::RunspacePoolHostResponse,
@@ -1079,14 +1081,17 @@ impl<T: PsrpTransport> RunspacePool<T> {
             .await
     }
 
-    /// Synchronously parse a `*HostCall` message body under `control_budget`.
+    /// Synchronously parse a `*HostCall` message body under `control_budget`,
+    /// also returning its estimated decoded byte weight.
     pub(crate) fn parse_host_call(
         &self,
         msg: &PsrpMessage,
-    ) -> Result<(i64, i64, HostMethodId, Vec<PsValue>)> {
+    ) -> Result<(i64, i64, HostMethodId, Vec<PsValue>, usize)> {
         // PSRP host call body: an Obj with MS containing ci (call id, I64),
         // mi (method id, I32/I64 depending on server), mp (method params list).
-        let parsed = parse_clixml_transient(&msg.data, &self.control_budget())?;
+        let mut budget = DecodeBudget::new(self.limits.max_pipeline_size());
+        let parsed = parse_clixml_within(&msg.data, &mut budget)?;
+        let decoded_bytes = budget.used();
         let root = parsed
             .into_iter()
             .next()
@@ -1120,7 +1125,7 @@ impl<T: PsrpTransport> RunspacePool<T> {
             },
             _ => Vec::new(),
         };
-        Ok((ci, mi_raw, mi, mp))
+        Ok((ci, mi_raw, mi, mp, decoded_bytes))
     }
 
     /// Encode and send (or encrypt-and-defer) the outcome of a dispatched host
@@ -1232,16 +1237,40 @@ impl<T: PsrpTransport> RunspacePool<T> {
 
     pub(crate) async fn signal_transport_stop_pipeline(&mut self, pid: Uuid) -> Result<()> {
         let stopped = self.transport.signal_stop_pipeline(pid).await;
-        self.observe(stopped)
+        if self.concurrent_mode {
+            stopped
+        } else {
+            self.observe(stopped)
+        }
     }
 
     pub(crate) async fn close_transport_pipeline(&mut self, pid: Uuid) -> Result<()> {
         let closed = self.transport.close_pipeline(pid).await;
-        self.observe(closed)
+        if self.concurrent_mode {
+            closed
+        } else {
+            self.observe(closed)
+        }
     }
 
-    pub(crate) async fn abandon_transport_pipeline_by_id(&mut self, pid: Uuid) {
-        self.transport.abandon_pipeline_by_id(pid).await;
+    pub(crate) async fn abandon_transport_pipeline_by_id(&mut self, pid: Uuid) -> bool {
+        self.transport.abandon_pipeline_by_id(pid).await
+    }
+
+    /// Discard any parked host responses (plaintext or pre-encrypted) belonging
+    /// to pipeline `pid`. Dropped `DeferredHostResponse` entries wipe their
+    /// plaintext `SecureString`s via `Drop`.
+    pub(crate) fn discard_deferred_host_responses_for(&mut self, pid: Uuid) {
+        self.deferred_host_responses.retain(|r| r.pid != pid);
+        self.deferred_encrypted_responses
+            .retain(|(_, p, _)| *p != pid);
+    }
+
+    /// Immediately clear and wipe every parked host response (called when a
+    /// concurrent pool closes or enters a fatal state).
+    pub(crate) fn clear_deferred_host_responses(&mut self) {
+        self.deferred_host_responses.clear();
+        self.deferred_encrypted_responses.clear();
     }
 
     pub(crate) async fn flush_deferred_host_responses_if_ready(&mut self) -> Result<()> {
@@ -1340,7 +1369,11 @@ impl<T: PsrpTransport> RunspacePool<T> {
                 .send_pipeline_fragment(&frag_bytes, pid)
                 .await
         };
-        self.observe(sent)
+        if self.concurrent_mode {
+            sent
+        } else {
+            self.observe(sent)
+        }
     }
 
     // --- private ---

@@ -10,10 +10,14 @@
 //! pool methods and acquires the mutex internally for each call.
 //!
 //! True wire-level concurrency (multiple pipelines running in parallel
-//! with messages interleaved) is **not** supported here — that would
-//! require a background dispatcher task owning the transport, which in
-//! turn needs `winrm-rs` to expose an `Arc`-owned `WinrmClient`. The
-//! shared-pool pattern is still useful:
+//! with messages interleaved up to `max_runspaces`) is provided by
+//! [`ConcurrentRunspacePool`](crate::ConcurrentRunspacePool) (use
+//! [`ConcurrentRunspacePool::scope`](crate::ConcurrentRunspacePool::scope) for
+//! a stack-local [`WinrmClient`](crate::WinrmClient) or
+//! [`ConcurrentRunspacePool::new`](crate::ConcurrentRunspacePool::new) for
+//! `'static` / SSH pools). `SharedRunspacePool` remains useful when you want
+//! serialized multi-task access or direct [`with_pool`](SharedRunspacePool::with_pool)
+//! access to the underlying [`RunspacePool`]:
 //!
 //! * Multiple tasks can submit scripts to the same long-lived pool
 //!   without the caller juggling `&mut`.

@@ -89,8 +89,9 @@ pub(crate) struct OutOfProcSession<P: Pipe> {
     /// Cuts the server's stdout into lines.
     lines: LineSplitter,
     /// `<Data>` payloads received and not yet handed out by `recv`, each a
-    /// complete PSRP fragment framed per `PSGuid`.
-    inbound: VecDeque<Vec<u8>>,
+    /// complete PSRP fragment framed per `PSGuid` alongside its originating
+    /// pipeline id (`None` for the pool stream `Uuid::nil()`).
+    inbound: VecDeque<(Option<Uuid>, Vec<u8>)>,
     /// Per-`PSGuid` buffer of bytes that have not yet completed a 21-byte-header
     /// PSRP fragment, preventing mid-fragment interleaving across `PSGuid`s.
     partial_fragments: HashMap<Uuid, Vec<u8>>,
@@ -158,6 +159,10 @@ impl<P: Pipe> OutOfProcSession<P> {
         self.concurrent
     }
 
+    pub(crate) fn is_command_open(&self, pid: Uuid) -> bool {
+        self.open_commands.contains(&pid)
+    }
+
     /// Bound every request by `timeout` instead of [`ACK_TIMEOUT`].
     pub(crate) fn with_ack_timeout(mut self, timeout: Duration) -> Self {
         self.ack_timeout = timeout;
@@ -217,9 +222,15 @@ impl<P: Pipe> OutOfProcSession<P> {
     /// that the pool can still see a terminal state; then comes the error.
     /// That includes the `<Data>` queued by the very chunk that broke it.
     pub(crate) async fn recv(&mut self) -> Result<Vec<u8>> {
+        self.recv_with_guid().await.map(|(_, payload)| payload)
+    }
+
+    /// Like [`Self::recv`], also returning the originating pipeline UUID
+    /// (`None` for `Uuid::nil()` pool-level `<Data>` lines).
+    pub(crate) async fn recv_with_guid(&mut self) -> Result<(Option<Uuid>, Vec<u8>)> {
         loop {
-            if let Some(payload) = self.dequeue() {
-                return Ok(payload);
+            if let Some(item) = self.dequeue() {
+                return Ok(item);
             }
             self.ready()?;
             if let Err(e) = self.pump().await {
@@ -229,12 +240,12 @@ impl<P: Pipe> OutOfProcSession<P> {
         }
     }
 
-    /// The oldest queued non-empty payload.
-    fn dequeue(&mut self) -> Option<Vec<u8>> {
-        while let Some(payload) = self.inbound.pop_front() {
+    /// The oldest queued non-empty payload and its originating pipeline id.
+    fn dequeue(&mut self) -> Option<(Option<Uuid>, Vec<u8>)> {
+        while let Some((guid, payload)) = self.inbound.pop_front() {
             self.inbound_bytes = self.inbound_bytes.saturating_sub(queue_cost(&payload));
             if !payload.is_empty() {
-                return Some(payload);
+                return Some((guid, payload));
             }
         }
         None
@@ -422,6 +433,14 @@ impl<P: Pipe> OutOfProcSession<P> {
         if payload.is_empty() {
             return Ok(());
         }
+        // In concurrent mode, drop `<Data>` carrying an unknown or already
+        // closed non-nil `PSGuid` before allocating in `partial_fragments`,
+        // `object_ids`, or `inbound`.
+        if self.concurrent && !guid.is_nil() && !self.open_commands.contains(&guid) {
+            tracing::debug!(%guid, "dropping OutOfProc <Data> for non-open concurrent command");
+            return Ok(());
+        }
+        let tag = (!guid.is_nil()).then_some(guid);
         // Fast path: no buffered bytes for `guid` and `payload` is a single
         // complete PSRP fragment. Avoids copying or touching `partial_fragments`.
         if !self.partial_fragments.contains_key(&guid)
@@ -430,7 +449,7 @@ impl<P: Pipe> OutOfProcSession<P> {
         {
             self.charge_inbound(queue_cost(&payload))?;
             self.remap_object_id(guid, &mut payload)?;
-            self.inbound.push_back(payload);
+            self.inbound.push_back((tag, payload));
             return Ok(());
         }
 
@@ -463,7 +482,7 @@ impl<P: Pipe> OutOfProcSession<P> {
                 self.charge_inbound(QUEUE_ENTRY_OVERHEAD)?;
             }
             self.remap_object_id(guid, &mut frag)?;
-            self.inbound.push_back(frag);
+            self.inbound.push_back((tag, frag));
         }
 
         if consumed < buf.len() {

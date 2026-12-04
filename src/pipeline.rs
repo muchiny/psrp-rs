@@ -1073,7 +1073,53 @@ pub(crate) fn error_text(v: &PsValue) -> String {
                 .fully_qualified_error_id
                 .filter(|id| !id.trim().is_empty())
         })
-        .unwrap_or_else(|| format!("{v:?}"))
+        .unwrap_or_else(|| bounded_debug_string(v, MAX_SERVER_MESSAGE_CHARS.saturating_mul(4)))
+}
+
+/// Format `v` via `Debug`, stopping once `max_bytes` are buffered so an
+/// adversarial multi-megabyte `ErrorRecord` never triggers a full allocation
+/// before [`escape_remote_text`] truncates it.
+fn bounded_debug_string(v: &PsValue, max_bytes: usize) -> String {
+    use std::fmt::Write as _;
+
+    struct Bounded {
+        out: String,
+        max_bytes: usize,
+    }
+
+    impl std::fmt::Write for Bounded {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let remaining = self.max_bytes.saturating_sub(self.out.len());
+            if remaining == 0 {
+                return Err(std::fmt::Error);
+            }
+            if s.len() <= remaining {
+                self.out.push_str(s);
+                Ok(())
+            } else {
+                // Stop on a valid UTF-8 character boundary within `remaining`.
+                let mut end = 0usize;
+                for (idx, ch) in s.char_indices() {
+                    let next = idx.saturating_add(ch.len_utf8());
+                    if next > remaining {
+                        break;
+                    }
+                    end = next;
+                }
+                if let Some(prefix) = s.get(..end) {
+                    self.out.push_str(prefix);
+                }
+                Err(std::fmt::Error)
+            }
+        }
+    }
+
+    let mut writer = Bounded {
+        out: String::with_capacity(max_bytes.min(256)),
+        max_bytes,
+    };
+    let _ = write!(writer, "{v:?}");
+    writer.out
 }
 
 #[cfg(test)]

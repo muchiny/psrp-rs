@@ -634,6 +634,10 @@ impl PsrpTransport for SshPsrpTransport {
             .await
     }
 
+    fn pipeline_has_its_own_stream(&self) -> bool {
+        self.inner.pipeline_has_its_own_stream()
+    }
+
     fn set_concurrent_mode(&mut self, enabled: bool) {
         self.inner.set_concurrent_mode(enabled);
     }
@@ -650,8 +654,8 @@ impl PsrpTransport for SshPsrpTransport {
         self.inner.close_pipeline(pipeline_id).await
     }
 
-    async fn abandon_pipeline_by_id(&mut self, pipeline_id: Uuid) {
-        self.inner.abandon_pipeline_by_id(pipeline_id).await;
+    async fn abandon_pipeline_by_id(&mut self, pipeline_id: Uuid) -> bool {
+        self.inner.abandon_pipeline_by_id(pipeline_id).await
     }
 }
 

@@ -13,7 +13,10 @@
 //! * **WinRM** — each pipeline gets its own WS-Man `CommandId`, independent
 //!   `Receive` long-poll stream, independent `Reassembler`, and independent
 //!   cancellation signal, all polled concurrently alongside the pool's shell
-//!   stream.
+//!   stream. Each concurrent WinRM pipeline keeps one HTTP long-poll `Receive`
+//!   open (plus one for the pool shell = `N + 1` concurrent requests against
+//!   `winrm-rs`'s 32-connection-per-host default); keep `max_runspaces <= 16`
+//!   per WinRM host unless you raise the HTTP pool limit.
 //!
 //! # Choosing between [`ConcurrentRunspacePool::new`] and [`ConcurrentRunspacePool::scope`]
 //!
@@ -30,13 +33,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll as TaskPoll;
 
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::clixml::decode::DecodeBudget;
 use crate::clixml::{PsObject, PsValue, to_clixml};
@@ -144,16 +148,19 @@ impl Drop for DriverLifecycle {
 
 /// Message delivered from the background driver to a [`ConcurrentPipelineHandle`].
 enum PipelineDelivery {
-    Message(PsrpMessage),
+    Message {
+        msg: PsrpMessage,
+        charged_bytes: usize,
+    },
     Stopped,
     Error(PsrpError),
 }
 
 impl PipelineDelivery {
-    fn wire_bytes(&self) -> usize {
+    fn charged_bytes(&self) -> usize {
         match self {
-            Self::Message(msg) => msg.data.len().saturating_add(64),
-            Self::Stopped | Self::Error(_) => 64,
+            Self::Message { charged_bytes, .. } => *charged_bytes,
+            Self::Stopped | Self::Error(_) => 0,
         }
     }
 }
@@ -180,6 +187,14 @@ enum DriverCommand {
     RequestSessionKey {
         reply_tx: oneshot::Sender<Result<()>>,
     },
+    EncryptSecureString {
+        plaintext: Zeroizing<String>,
+        reply_tx: oneshot::Sender<Result<String>>,
+    },
+    DecryptSecureString {
+        base64_body: String,
+        reply_tx: oneshot::Sender<Result<String>>,
+    },
     Close {
         force: bool,
         reply_tx: oneshot::Sender<Result<()>>,
@@ -190,6 +205,7 @@ enum DriverCommand {
 struct PipelineRegistration {
     rx: mpsc::Receiver<PipelineDelivery>,
     has_overflow: Arc<AtomicBool>,
+    queued_wire_bytes: Arc<AtomicUsize>,
 }
 
 /// Clone-able handle to a [`RunspacePool`] supporting up to `max_runspaces`
@@ -261,7 +277,9 @@ impl ConcurrentRunspacePool {
     /// (`WinrmPsrpTransport<'c>`) run up to `max_runspaces` pipelines
     /// concurrently via `tokio::join!` / `tokio::try_join!`. If `f` does not
     /// explicitly call [`Self::close`], the pool and server-side shell are
-    /// closed cleanly before `scope` returns.
+    /// closed automatically before `scope` returns (any error from that
+    /// best-effort auto-close is logged at `debug` level; call
+    /// `pool.close().await?` explicitly inside `f` to observe close errors).
     pub async fn scope<T, F, Fut, R>(pool: RunspacePool<T>, f: F) -> Result<R>
     where
         T: PsrpTransport,
@@ -464,6 +482,7 @@ impl ConcurrentRunspacePool {
             input_closed,
             rx: registration.rx,
             has_overflow: registration.has_overflow,
+            queued_wire_bytes: registration.queued_wire_bytes,
             cmd_tx: self.cmd_tx.clone(),
             abandon_tx: self.abandon_tx.clone(),
             drain_notify: Arc::clone(&self.drain_notify),
@@ -521,6 +540,39 @@ impl ConcurrentRunspacePool {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(DriverCommand::RequestSessionKey { reply_tx })
+            .await
+            .map_err(|_| self.meta.fatal_error_or_closed())?;
+        reply_rx
+            .await
+            .map_err(|_| self.meta.fatal_error_or_closed())?
+    }
+
+    /// Encrypt a plaintext `SecureString` value using the pool's negotiated
+    /// session key, returning base64 ciphertext suitable for a CLIXML `<SS>`
+    /// element. Call [`Self::request_session_key`] first.
+    pub async fn encrypt_secure_string(&self, plaintext: &str) -> Result<String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(DriverCommand::EncryptSecureString {
+                plaintext: Zeroizing::new(plaintext.to_owned()),
+                reply_tx,
+            })
+            .await
+            .map_err(|_| self.meta.fatal_error_or_closed())?;
+        reply_rx
+            .await
+            .map_err(|_| self.meta.fatal_error_or_closed())?
+    }
+
+    /// Decrypt a base64-encoded `<SS>` element body using the pool's
+    /// negotiated session key.
+    pub async fn decrypt_secure_string(&self, base64_body: &str) -> Result<String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(DriverCommand::DecryptSecureString {
+                base64_body: base64_body.to_owned(),
+                reply_tx,
+            })
             .await
             .map_err(|_| self.meta.fatal_error_or_closed())?;
         reply_rx
@@ -593,9 +645,15 @@ impl ConcurrentRunspacePool {
             }
             return Err(self.meta.fatal_error_or_closed());
         }
-        let outcome = reply_rx
-            .await
-            .map_err(|_| self.meta.fatal_error_or_closed())?;
+        let outcome = match reply_rx.await {
+            Ok(res) => res,
+            Err(_) => {
+                if self.meta.closed.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                return Err(self.meta.fatal_error_or_closed());
+            }
+        };
         // Only mark closed and join the driver if the close was actually accepted
         // (non-force close with active pipelines leaves the driver running).
         if self.meta.closed.load(Ordering::SeqCst) {
@@ -621,6 +679,7 @@ pub struct ConcurrentPipelineHandle {
     input_closed: bool,
     rx: mpsc::Receiver<PipelineDelivery>,
     has_overflow: Arc<AtomicBool>,
+    queued_wire_bytes: Arc<AtomicUsize>,
     cmd_tx: mpsc::Sender<DriverCommand>,
     abandon_tx: mpsc::UnboundedSender<(Uuid, bool)>,
     drain_notify: Arc<Notify>,
@@ -752,7 +811,17 @@ impl ConcurrentPipelineHandle {
 
     async fn recv_delivery(&mut self) -> Option<PipelineDelivery> {
         let item = self.rx.recv().await;
-        if self.has_overflow.load(Ordering::Acquire) {
+        if let Some(ref delivery) = item {
+            let cost = delivery.charged_bytes();
+            if cost > 0 {
+                let _ =
+                    self.queued_wire_bytes
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                            Some(cur.saturating_sub(cost))
+                        });
+            }
+        }
+        if self.has_overflow.load(Ordering::SeqCst) {
             self.drain_notify.notify_one();
         }
         item
@@ -769,6 +838,7 @@ impl ConcurrentPipelineHandle {
         loop {
             if !self.cancel_signalled && cancel.is_some_and(CancellationToken::is_cancelled) {
                 if let Err(e) = self.stop().await {
+                    let _ = self.abandon_tx.send((self.pid, false));
                     self.finished = true;
                     return Err(e);
                 }
@@ -788,6 +858,7 @@ impl ConcurrentPipelineHandle {
                         biased;
                         () = token.cancelled() => {
                             if let Err(e) = self.stop().await {
+                                let _ = self.abandon_tx.send((self.pid, false));
                                 self.finished = true;
                                 return Err(e);
                             }
@@ -802,7 +873,7 @@ impl ConcurrentPipelineHandle {
             };
 
             let msg = match delivery {
-                Some(PipelineDelivery::Message(msg)) => msg,
+                Some(PipelineDelivery::Message { msg, .. }) => msg,
                 Some(PipelineDelivery::Stopped) => {
                     self.finished = true;
                     if self.cancel_signalled {
@@ -925,20 +996,23 @@ struct ActivePipeline {
     tx: mpsc::Sender<PipelineDelivery>,
     overflow: VecDeque<PipelineDelivery>,
     has_overflow: Arc<AtomicBool>,
-    queued_wire_bytes: usize,
+    queued_wire_bytes: Arc<AtomicUsize>,
     reassembler: Option<Reassembler>,
-    /// Held for the lifetime of the server-side pipeline so a free runspace
-    /// slot is only handed out once this pipeline finishes or is abandoned.
-    _permit: OwnedSemaphorePermit,
+    /// Held for the lifetime of the server-side pipeline (and shared with
+    /// `DrainingOverflow` / `draining_permits` if either remains active) so
+    /// the semaphore slot is freed only once both remote teardown and local
+    /// overflow draining have completed.
+    permit: Arc<OwnedSemaphorePermit>,
 }
 
-/// Tail buffer of an already-finished pipeline whose permit and server command
-/// have been released, waiting only for the caller to drain its remaining
-/// buffered messages.
+/// Tail buffer of an already-finished pipeline whose server command has closed,
+/// retaining its semaphore permit until the caller drains or drops the handle
+/// so pool-wide draining memory remains bounded by `max_runspaces`.
 struct DrainingOverflow {
     tx: mpsc::Sender<PipelineDelivery>,
     overflow: VecDeque<PipelineDelivery>,
     has_overflow: Arc<AtomicBool>,
+    _permit: Arc<OwnedSemaphorePermit>,
 }
 
 struct CompletedHostCall {
@@ -946,6 +1020,7 @@ struct CompletedHostCall {
     pid: Uuid,
     ci: i64,
     mi_raw: i64,
+    mp_bytes: usize,
     result: Result<Option<PsValue>>,
 }
 
@@ -960,7 +1035,12 @@ struct PoolDriver<T: PsrpTransport> {
     lifecycle: Arc<DriverLifecycle>,
     pipelines: HashMap<Uuid, ActivePipeline>,
     draining: Vec<DrainingOverflow>,
+    /// Permits of abandoned pipelines whose remote command is still draining
+    /// asynchronously in the transport (WinRM), released upon
+    /// [`RecvChunk::PipelineDrained`].
+    draining_permits: HashMap<Uuid, Arc<OwnedSemaphorePermit>>,
     in_flight_host_calls: Vec<HostCallFuture>,
+    in_flight_host_bytes: usize,
     session_key_waiters: Vec<oneshot::Sender<Result<()>>>,
 }
 
@@ -982,7 +1062,9 @@ impl<T: PsrpTransport> PoolDriver<T> {
             lifecycle,
             pipelines: HashMap::new(),
             draining: Vec::new(),
+            draining_permits: HashMap::new(),
             in_flight_host_calls: Vec::new(),
+            in_flight_host_bytes: 0,
             session_key_waiters: Vec::new(),
         }
     }
@@ -998,6 +1080,12 @@ impl<T: PsrpTransport> PoolDriver<T> {
         }
 
         loop {
+            // Drain pending abandon notices before handling commands or reads
+            // so a dropped handle releases its slot before a subsequent `close`.
+            while let Ok((pid, stop_already_signalled)) = self.abandon_rx.try_recv() {
+                self.handle_abandon(pid, stop_already_signalled).await;
+            }
+
             let dropped_pids = self.flush_all_overflow();
             for pid in dropped_pids {
                 self.handle_abandon(pid, false).await;
@@ -1008,9 +1096,9 @@ impl<T: PsrpTransport> PoolDriver<T> {
                 return;
             }
 
+            // Fair (non-biased) select prevents sustained `write_input` bursts
+            // from starving `recv_next_transport_chunk`.
             tokio::select! {
-                biased;
-
                 Some((pid, stop_already_signalled)) = self.abandon_rx.recv() => {
                     self.handle_abandon(pid, stop_already_signalled).await;
                 }
@@ -1070,12 +1158,18 @@ impl<T: PsrpTransport> PoolDriver<T> {
                 permit,
                 reply_tx,
             } => {
+                // Caller was cancelled/dropped before we even started the command:
+                // drop `permit` immediately without touching the transport.
+                if reply_tx.is_closed() {
+                    return None;
+                }
                 if let Err(e) = self.pool.ensure_state(RunspacePoolState::Opened) {
                     let _ = reply_tx.send(Err(e));
                     return None;
                 }
                 let (tx, rx) = mpsc::channel(PIPELINE_CHANNEL_CAPACITY);
                 let has_overflow = Arc::new(AtomicBool::new(false));
+                let queued_wire_bytes = Arc::new(AtomicUsize::new(0));
                 let reassembler = self.pool.pipeline_has_its_own_stream().then(|| {
                     Reassembler::with_max_message_size(self.meta.limits.max_message_size())
                 });
@@ -1085,9 +1179,9 @@ impl<T: PsrpTransport> PoolDriver<T> {
                         tx,
                         overflow: VecDeque::new(),
                         has_overflow: Arc::clone(&has_overflow),
-                        queued_wire_bytes: 0,
+                        queued_wire_bytes: Arc::clone(&queued_wire_bytes),
                         reassembler,
-                        _permit: permit,
+                        permit: Arc::new(permit),
                     },
                 );
                 match self
@@ -1096,7 +1190,18 @@ impl<T: PsrpTransport> PoolDriver<T> {
                     .await
                 {
                     Ok(()) => {
-                        let _ = reply_tx.send(Ok(PipelineRegistration { rx, has_overflow }));
+                        if reply_tx
+                            .send(Ok(PipelineRegistration {
+                                rx,
+                                has_overflow,
+                                queued_wire_bytes,
+                            }))
+                            .is_err()
+                        {
+                            // Caller dropped while `send_pipeline_message` was in
+                            // flight: stop & abandon the orphaned command right away.
+                            self.handle_abandon(pid, false).await;
+                        }
                     }
                     Err(e) => {
                         self.pipelines.remove(&pid);
@@ -1144,24 +1249,67 @@ impl<T: PsrpTransport> PoolDriver<T> {
                 }
                 None
             }
+            DriverCommand::EncryptSecureString {
+                plaintext,
+                reply_tx,
+            } => {
+                let res = self.pool.encrypt_secure_string(&plaintext);
+                let _ = reply_tx.send(res);
+                None
+            }
+            DriverCommand::DecryptSecureString {
+                base64_body,
+                reply_tx,
+            } => {
+                let res = self.pool.decrypt_secure_string(&base64_body);
+                let _ = reply_tx.send(res);
+                None
+            }
             DriverCommand::Close { force, reply_tx } => {
-                if !force && !self.pipelines.is_empty() {
+                let busy = self
+                    .pipelines
+                    .len()
+                    .saturating_add(self.draining.len())
+                    .saturating_add(self.draining_permits.len());
+                if !force && busy > 0 {
                     let _ = reply_tx.send(Err(PsrpError::protocol(format!(
-                        "cannot close ConcurrentRunspacePool: {} pipeline(s) still active",
-                        self.pipelines.len()
+                        "cannot close ConcurrentRunspacePool: {busy} pipeline(s) still active"
                     ))));
                     return None;
+                }
+                if !force {
+                    // Flush any still-finishing host callbacks (for example a
+                    // trailing void `Write-Host` sent in the same chunk as
+                    // `PipelineState::Completed`) before tearing down the shell.
+                    while !self.in_flight_host_calls.is_empty() {
+                        let done = next_host_call(&mut self.in_flight_host_calls).await;
+                        if let Err(e) = self.handle_completed_host_call(done).await {
+                            tracing::debug!(
+                                "host call completion during graceful close failed: {e}"
+                            );
+                        }
+                    }
                 }
                 self.meta.closed.store(true, Ordering::SeqCst);
                 self.meta.slots.close();
                 self.lifecycle.closed.store(true, Ordering::SeqCst);
+                self.pool.clear_deferred_host_responses();
 
+                // Best-effort stop + close each active command without waiting
+                // 5s per command: `self.pool.close().await` tears down the whole
+                // server shell immediately afterwards.
                 let active_pids: Vec<Uuid> = self.pipelines.keys().copied().collect();
                 for pid in active_pids {
-                    self.handle_abandon(pid, false).await;
+                    let _ = self.pipelines.remove(&pid);
+                    if self.meta.fatal_error().is_none() {
+                        let _ = self.pool.signal_transport_stop_pipeline(pid).await;
+                        let _ = self.pool.close_transport_pipeline(pid).await;
+                    }
                 }
                 self.draining.clear();
+                self.draining_permits.clear();
                 self.in_flight_host_calls.clear();
+                self.in_flight_host_bytes = 0;
                 for waiter in self.session_key_waiters.drain(..) {
                     let _ = waiter.send(Err(PsrpError::protocol("runspace pool closed")));
                 }
@@ -1172,19 +1320,49 @@ impl<T: PsrpTransport> PoolDriver<T> {
     }
 
     async fn handle_abandon(&mut self, pid: Uuid, stop_already_signalled: bool) {
-        let Some(_removed) = self.pipelines.remove(&pid) else {
+        self.pool.discard_deferred_host_responses_for(pid);
+        let Some(removed) = self.pipelines.remove(&pid) else {
             return;
         };
-        if !self.pool.transport_failing() {
+        if self.meta.fatal_error().is_none() {
             if !stop_already_signalled
                 && let Err(e) = self.pool.signal_transport_stop_pipeline(pid).await
             {
                 tracing::debug!(%pid, "stop signal for abandoned concurrent pipeline failed: {e}");
             }
-            self.pool.abandon_transport_pipeline_by_id(pid).await;
+            if self.pool.abandon_transport_pipeline_by_id(pid).await {
+                // Keep the semaphore permit reserved while the transport drains
+                // this command asynchronously, without blocking sibling streams.
+                self.draining_permits.insert(pid, removed.permit);
+            }
         }
-        // `_removed` drops here, releasing the `OwnedSemaphorePermit` only after
-        // the server-side command has been stopped & settled.
+    }
+
+    async fn handle_pipeline_stream_ended(&mut self, pid: Uuid) -> Result<()> {
+        let Some(active) = self.pipelines.get(&pid) else {
+            return Ok(());
+        };
+        let is_idle = active.reassembler.as_ref().is_none_or(Reassembler::is_idle);
+        if is_idle {
+            let synth = PsrpMessage {
+                destination: Destination::Client,
+                message_type: MessageType::PipelineState,
+                rpid: self.meta.rpid,
+                pid,
+                data: to_clixml(&PsValue::Object(
+                    PsObject::new().with("PipelineState", PsValue::I32(4)),
+                )),
+            };
+            self.deliver_pipeline_message(pid, synth).await?;
+        } else {
+            self.fail_single_pipeline(
+                pid,
+                PsrpError::fragment("pipeline command stream ended with incomplete fragment"),
+                true,
+            )
+            .await;
+        }
+        Ok(())
     }
 
     async fn handle_chunk(&mut self, chunk: RecvChunk) -> Result<()> {
@@ -1207,23 +1385,7 @@ impl<T: PsrpTransport> PoolDriver<T> {
                 bytes,
             } => {
                 if bytes.is_empty() {
-                    let should_synthesize = self
-                        .pipelines
-                        .get(&pid)
-                        .is_some_and(|p| p.reassembler.as_ref().is_none_or(Reassembler::is_idle));
-                    if should_synthesize {
-                        let synth = PsrpMessage {
-                            destination: Destination::Client,
-                            message_type: MessageType::PipelineState,
-                            rpid: self.meta.rpid,
-                            pid,
-                            data: to_clixml(&PsValue::Object(
-                                PsObject::new().with("PipelineState", PsValue::I32(4)),
-                            )),
-                        };
-                        self.deliver_pipeline_message(pid, synth).await?;
-                    }
-                    return Ok(());
+                    return self.handle_pipeline_stream_ended(pid).await;
                 }
 
                 let decoded = {
@@ -1268,9 +1430,14 @@ impl<T: PsrpTransport> PoolDriver<T> {
                 }
                 Ok(())
             }
+            RecvChunk::PipelineStreamEnded(pid) => self.handle_pipeline_stream_ended(pid).await,
             RecvChunk::PipelineStopped(pid) => {
                 self.deliver_terminal_control(pid, PipelineDelivery::Stopped)
                     .await;
+                Ok(())
+            }
+            RecvChunk::PipelineDrained(pid) => {
+                let _ = self.draining_permits.remove(&pid);
                 Ok(())
             }
             RecvChunk::PipelineError { pipeline_id, error } => {
@@ -1282,14 +1449,39 @@ impl<T: PsrpTransport> PoolDriver<T> {
 
     async fn route_message(&mut self, msg: PsrpMessage, stream_pid: Option<Uuid>) -> Result<()> {
         match msg.message_type {
-            MessageType::RunspacePoolHostCall | MessageType::PipelineHostCall => {
-                if let Some(expected) = stream_pid
-                    && msg.pid != expected
+            MessageType::RunspacePoolHostCall => {
+                // MS-PSRP §2.2.2.15: RunspacePoolHostCall belongs strictly on
+                // the pool stream with `pid == Guid.Empty`.
+                if stream_pid.is_some()
+                    || !msg.pid.is_nil()
+                    || (!msg.rpid.is_nil() && msg.rpid != self.meta.rpid)
                 {
                     tracing::debug!(
-                        expected_pid = %expected,
+                        expected_rpid = %self.meta.rpid,
+                        got_rpid = %msg.rpid,
                         got_pid = %msg.pid,
-                        "dropping host call with mismatched stream pid"
+                        ?stream_pid,
+                        "dropping RunspacePoolHostCall with invalid stream/rpid/pid"
+                    );
+                    return Ok(());
+                }
+                self.spawn_host_call(&msg).await?;
+                Ok(())
+            }
+            MessageType::PipelineHostCall => {
+                // MS-PSRP §2.2.2.15: PipelineHostCall must target a currently
+                // active non-nil pipeline matching `rpid` and `stream_pid`.
+                if msg.rpid != self.meta.rpid
+                    || msg.pid.is_nil()
+                    || stream_pid.is_some_and(|expected| msg.pid != expected)
+                    || !self.pipelines.contains_key(&msg.pid)
+                {
+                    tracing::debug!(
+                        expected_rpid = %self.meta.rpid,
+                        got_rpid = %msg.rpid,
+                        got_pid = %msg.pid,
+                        ?stream_pid,
+                        "dropping PipelineHostCall for inactive or mismatched pipeline"
                     );
                     return Ok(());
                 }
@@ -1320,7 +1512,7 @@ impl<T: PsrpTransport> PoolDriver<T> {
             | MessageType::ApplicationPrivateData => self.pool.on_pool_message(&msg),
             _ => {
                 // Pipeline-scoped message: enforce strict rpid + pid matching
-                // (and stream_pid matching on per-command WinRM streams).
+                // (and stream_pid matching on per-command WinRM/OutOfProc streams).
                 if msg.rpid != self.meta.rpid {
                     tracing::debug!(
                         expected_rpid = %self.meta.rpid,
@@ -1348,12 +1540,16 @@ impl<T: PsrpTransport> PoolDriver<T> {
     }
 
     async fn spawn_host_call(&mut self, msg: &PsrpMessage) -> Result<()> {
-        let (ci, mi_raw, mi, mp) = self.pool.parse_host_call(msg)?;
+        let (ci, mi_raw, mi, mp, mp_bytes) = self.pool.parse_host_call(msg)?;
         let response_type = match msg.message_type {
             MessageType::RunspacePoolHostCall => MessageType::RunspacePoolHostResponse,
             _ => MessageType::PipelineHostResponse,
         };
-        if self.in_flight_host_calls.len() >= MAX_CONCURRENT_HOST_CALLS {
+        let max_host_bytes = self.meta.limits.max_pipeline_size();
+        if self.in_flight_host_calls.len() >= MAX_CONCURRENT_HOST_CALLS
+            || self.in_flight_host_bytes.saturating_add(mp_bytes) > max_host_bytes
+        {
+            drop(mp);
             if !mi.is_void() {
                 self.pool
                     .complete_host_call_result(
@@ -1362,13 +1558,14 @@ impl<T: PsrpTransport> PoolDriver<T> {
                         ci,
                         mi_raw,
                         Err(PsrpError::protocol(
-                            "too many concurrent host callbacks in flight",
+                            "too many concurrent host callbacks or arguments in flight",
                         )),
                     )
                     .await?;
             }
             return Ok(());
         }
+        self.in_flight_host_bytes = self.in_flight_host_bytes.saturating_add(mp_bytes);
         let host = self.pool.host_arc();
         let pid = msg.pid;
         self.in_flight_host_calls.push(Box::pin(async move {
@@ -1378,6 +1575,7 @@ impl<T: PsrpTransport> PoolDriver<T> {
                 pid,
                 ci,
                 mi_raw,
+                mp_bytes,
                 result,
             }
         }));
@@ -1385,10 +1583,10 @@ impl<T: PsrpTransport> PoolDriver<T> {
     }
 
     async fn handle_completed_host_call(&mut self, done: CompletedHostCall) -> Result<()> {
+        self.in_flight_host_bytes = self.in_flight_host_bytes.saturating_sub(done.mp_bytes);
         // If a pipeline host call finished after its pipeline was already
         // closed/abandoned, wipe any plaintext SecureString and drop the reply.
         if done.response_type == MessageType::PipelineHostResponse
-            && !done.pid.is_nil()
             && !self.pipelines.contains_key(&done.pid)
         {
             if let Ok(Some(mut value)) = done.result {
@@ -1421,8 +1619,18 @@ impl<T: PsrpTransport> PoolDriver<T> {
             && extract_pipeline_state(&msg.data, &self.pool.control_budget())
                 .is_ok_and(|state| state.is_terminal());
 
-        let limit_exceeded = self.enqueue_for_pipeline(pid, PipelineDelivery::Message(msg));
-        match limit_exceeded {
+        let outcome = if is_terminal {
+            self.enqueue_terminal_for_pipeline(
+                pid,
+                PipelineDelivery::Message {
+                    msg,
+                    charged_bytes: 0,
+                },
+            )
+        } else {
+            self.enqueue_data_for_pipeline(pid, msg)
+        };
+        match outcome {
             EnqueueOutcome::Delivered => {
                 if is_terminal {
                     self.finish_pipeline_normally(pid).await?;
@@ -1447,12 +1655,13 @@ impl<T: PsrpTransport> PoolDriver<T> {
     }
 
     /// Push a terminal control item (`Stopped` / `Error`) to `pid`, close its
-    /// transport command, and release its semaphore permit immediately.
+    /// transport command, and move any remaining overflow into `self.draining`.
     async fn deliver_terminal_control(&mut self, pid: Uuid, item: PipelineDelivery) {
         if !self.pipelines.contains_key(&pid) {
             return;
         }
-        let _ = self.enqueue_for_pipeline(pid, item);
+        self.pool.discard_deferred_host_responses_for(pid);
+        let _ = self.enqueue_terminal_for_pipeline(pid, item);
         let _ = self.pool.close_transport_pipeline(pid).await;
         if let Some(active) = self.pipelines.remove(&pid)
             && !active.overflow.is_empty()
@@ -1461,11 +1670,13 @@ impl<T: PsrpTransport> PoolDriver<T> {
                 tx: active.tx,
                 overflow: active.overflow,
                 has_overflow: active.has_overflow,
+                _permit: active.permit,
             });
         }
     }
 
     async fn finish_pipeline_normally(&mut self, pid: Uuid) -> Result<()> {
+        self.pool.discard_deferred_host_responses_for(pid);
         // Close the command on the transport first so OutOfProc sends
         // `<Close PSGuid='pid'/>` before another pipeline claims the slot.
         self.pool.close_transport_pipeline(pid).await?;
@@ -1476,6 +1687,7 @@ impl<T: PsrpTransport> PoolDriver<T> {
                 tx: active.tx,
                 overflow: active.overflow,
                 has_overflow: active.has_overflow,
+                _permit: active.permit,
             });
         }
         Ok(())
@@ -1487,33 +1699,93 @@ impl<T: PsrpTransport> PoolDriver<T> {
         err: PsrpError,
         already_ended_on_wire: bool,
     ) {
+        self.pool.discard_deferred_host_responses_for(pid);
         if let Some(active) = self.pipelines.get_mut(&pid) {
-            // Clear buffered data and append the terminal error so the handle
-            // observes it promptly.
-            active.overflow.clear();
-            active.queued_wire_bytes = 0;
-            active.has_overflow.store(false, Ordering::Release);
-            let _ = self.enqueue_for_pipeline(pid, PipelineDelivery::Error(err));
+            // Clear buffered overflow and credit back its charged wire bytes,
+            // then push the terminal error unconditionally so the handle never
+            // loses the real error even under tight `max_pipeline_size`.
+            let mut freed = 0usize;
+            for evicted in active.overflow.drain(..) {
+                freed = freed.saturating_add(evicted.charged_bytes());
+            }
+            if freed > 0 {
+                let _ = active.queued_wire_bytes.try_update(
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |cur| Some(cur.saturating_sub(freed)),
+                );
+            }
+            active.has_overflow.store(false, Ordering::SeqCst);
+            let _ = self.enqueue_terminal_for_pipeline(pid, PipelineDelivery::Error(err));
         }
-        if !already_ended_on_wire && !self.pool.transport_failing() {
+        let draining_remote = if !already_ended_on_wire && self.meta.fatal_error().is_none() {
             let _ = self.pool.signal_transport_stop_pipeline(pid).await;
-            self.pool.abandon_transport_pipeline_by_id(pid).await;
+            self.pool.abandon_transport_pipeline_by_id(pid).await
         } else {
             let _ = self.pool.close_transport_pipeline(pid).await;
-        }
-        if let Some(active) = self.pipelines.remove(&pid)
-            && !active.overflow.is_empty()
-        {
-            self.draining.push(DrainingOverflow {
-                tx: active.tx,
-                overflow: active.overflow,
-                has_overflow: active.has_overflow,
-            });
+            false
+        };
+        if let Some(active) = self.pipelines.remove(&pid) {
+            if !active.overflow.is_empty() {
+                self.draining.push(DrainingOverflow {
+                    tx: active.tx,
+                    overflow: active.overflow,
+                    has_overflow: active.has_overflow,
+                    _permit: Arc::clone(&active.permit),
+                });
+            }
+            if draining_remote {
+                self.draining_permits.insert(pid, active.permit);
+            }
         }
     }
 
-    fn enqueue_for_pipeline(&mut self, pid: Uuid, item: PipelineDelivery) -> EnqueueOutcome {
+    fn enqueue_data_for_pipeline(&mut self, pid: Uuid, msg: PsrpMessage) -> EnqueueOutcome {
         let max_bytes = self.meta.limits.max_pipeline_size();
+        let Some(active) = self.pipelines.get_mut(&pid) else {
+            return EnqueueOutcome::ReceiverDropped;
+        };
+        let cost = msg.data.len().saturating_add(64);
+        let current = active.queued_wire_bytes.load(Ordering::SeqCst);
+        if current.saturating_add(cost) > max_bytes {
+            return EnqueueOutcome::OverflowExceeded;
+        }
+        active.queued_wire_bytes.fetch_add(cost, Ordering::SeqCst);
+        let item = PipelineDelivery::Message {
+            msg,
+            charged_bytes: cost,
+        };
+        if active.overflow.is_empty() {
+            match active.tx.try_send(item) {
+                Ok(()) => return EnqueueOutcome::Delivered,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    let _ = active.queued_wire_bytes.try_update(
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                        |cur| Some(cur.saturating_sub(cost)),
+                    );
+                    return EnqueueOutcome::ReceiverDropped;
+                }
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    active.overflow.push_back(item);
+                    active.has_overflow.store(true, Ordering::SeqCst);
+                    return EnqueueOutcome::Delivered;
+                }
+            }
+        }
+        active.overflow.push_back(item);
+        active.has_overflow.store(true, Ordering::SeqCst);
+        EnqueueOutcome::Delivered
+    }
+
+    /// Push a single terminal control delivery (`PipelineState`, `Stopped`, or
+    /// `Error`), bypassing `max_pipeline_size` so termination is never silently
+    /// dropped.
+    fn enqueue_terminal_for_pipeline(
+        &mut self,
+        pid: Uuid,
+        item: PipelineDelivery,
+    ) -> EnqueueOutcome {
         let Some(active) = self.pipelines.get_mut(&pid) else {
             return EnqueueOutcome::ReceiverDropped;
         };
@@ -1524,24 +1796,14 @@ impl<T: PsrpTransport> PoolDriver<T> {
                     return EnqueueOutcome::ReceiverDropped;
                 }
                 Err(mpsc::error::TrySendError::Full(item)) => {
-                    let cost = item.wire_bytes();
-                    if cost > max_bytes {
-                        return EnqueueOutcome::OverflowExceeded;
-                    }
-                    active.queued_wire_bytes = cost;
                     active.overflow.push_back(item);
-                    active.has_overflow.store(true, Ordering::Release);
+                    active.has_overflow.store(true, Ordering::SeqCst);
                     return EnqueueOutcome::Delivered;
                 }
             }
         }
-        let next_bytes = active.queued_wire_bytes.saturating_add(item.wire_bytes());
-        if next_bytes > max_bytes {
-            return EnqueueOutcome::OverflowExceeded;
-        }
-        active.queued_wire_bytes = next_bytes;
         active.overflow.push_back(item);
-        active.has_overflow.store(true, Ordering::Release);
+        active.has_overflow.store(true, Ordering::SeqCst);
         EnqueueOutcome::Delivered
     }
 
@@ -1553,18 +1815,15 @@ impl<T: PsrpTransport> PoolDriver<T> {
         let mut closed_pids = Vec::new();
         for (&pid, active) in &mut self.pipelines {
             while let Some(front) = active.overflow.pop_front() {
-                let cost = front.wire_bytes();
                 match active.tx.try_send(front) {
-                    Ok(()) => {
-                        active.queued_wire_bytes = active.queued_wire_bytes.saturating_sub(cost);
-                    }
+                    Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(item)) => {
                         active.overflow.push_front(item);
                         break;
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         active.overflow.clear();
-                        active.queued_wire_bytes = 0;
+                        active.queued_wire_bytes.store(0, Ordering::SeqCst);
                         closed_pids.push(pid);
                         break;
                     }
@@ -1572,7 +1831,7 @@ impl<T: PsrpTransport> PoolDriver<T> {
             }
             active
                 .has_overflow
-                .store(!active.overflow.is_empty(), Ordering::Release);
+                .store(!active.overflow.is_empty(), Ordering::SeqCst);
         }
 
         self.draining.retain_mut(|entry| {
@@ -1585,13 +1844,13 @@ impl<T: PsrpTransport> PoolDriver<T> {
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         entry.overflow.clear();
-                        entry.has_overflow.store(false, Ordering::Release);
+                        entry.has_overflow.store(false, Ordering::SeqCst);
                         return false;
                     }
                 }
             }
             let keep = !entry.overflow.is_empty();
-            entry.has_overflow.store(keep, Ordering::Release);
+            entry.has_overflow.store(keep, Ordering::SeqCst);
             keep
         });
         closed_pids
@@ -1603,13 +1862,16 @@ impl<T: PsrpTransport> PoolDriver<T> {
     async fn enter_fatal_state(mut self, err: PsrpError) {
         let reason = err.to_string();
         self.meta.set_fatal(reason.clone());
+        self.pool.clear_deferred_host_responses();
         for (_, active) in self.pipelines.drain() {
             let _ = active
                 .tx
                 .try_send(PipelineDelivery::Error(PsrpError::protocol(reason.clone())));
         }
         self.draining.clear();
+        self.draining_permits.clear();
         self.in_flight_host_calls.clear();
+        self.in_flight_host_bytes = 0;
         for waiter in self.session_key_waiters.drain(..) {
             let _ = waiter.send(Err(PsrpError::protocol(reason.clone())));
         }
@@ -1622,6 +1884,10 @@ impl<T: PsrpTransport> PoolDriver<T> {
                 DriverCommand::SendPipelineMessage { reply_tx, .. }
                 | DriverCommand::StopPipeline { reply_tx, .. }
                 | DriverCommand::RequestSessionKey { reply_tx } => {
+                    let _ = reply_tx.send(Err(PsrpError::protocol(reason.clone())));
+                }
+                DriverCommand::EncryptSecureString { reply_tx, .. }
+                | DriverCommand::DecryptSecureString { reply_tx, .. } => {
                     let _ = reply_tx.send(Err(PsrpError::protocol(reason.clone())));
                 }
                 DriverCommand::Close { reply_tx, .. } => {
@@ -1651,7 +1917,7 @@ async fn next_host_call(in_flight: &mut Vec<HostCallFuture>) -> CompletedHostCal
             if let Some(fut) = in_flight.get_mut(i)
                 && let TaskPoll::Ready(done) = fut.as_mut().poll(cx)
             {
-                drop(in_flight.swap_remove(i));
+                drop(in_flight.remove(i));
                 return TaskPoll::Ready(done);
             }
         }
@@ -1874,10 +2140,18 @@ mod tests {
             Some(PipelineEvent::Output(PsValue::String("p2-first".into())))
         );
 
-        // Cancel ONLY p1; server ACKs Stopped for p1 while continuing p2.
+        // Cancel ONLY p1; server ACKs Stopped for p1 only after receiving the
+        // stop signal, while continuing p2.
         c1.cancel();
-        t.push_incoming(pipeline_state_frame(12, rpid, p1, PipelineState::Stopped));
+        let t_ack = t.clone();
+        let ack_task = tokio::spawn(async move {
+            while !t_ack.stopped_pipelines().contains(&p1) {
+                tokio::task::yield_now().await;
+            }
+            t_ack.push_incoming(pipeline_state_frame(12, rpid, p1, PipelineState::Stopped));
+        });
         let err = h1.next_event_with_cancel(&c1).await.unwrap_err();
+        ack_task.await.unwrap();
         assert!(matches!(err, PsrpError::Cancelled), "{err:?}");
         assert_eq!(t.stopped_pipelines(), vec![p1]);
 
@@ -2287,8 +2561,17 @@ mod tests {
             .unwrap();
         assert_eq!(r2.output, vec![PsValue::I32(77)]);
 
-        // Now release p1's ReadLine callback and complete p1.
+        // Now release p1's ReadLine callback, wait for the PipelineHostResponse
+        // to be sent on the wire (as a real PowerShell server would before
+        // advancing the script), and then complete p1.
         gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !t.pipeline_sends().contains(&p1) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("PipelineHostResponse must be sent after ReadLine unblocks");
         t.push_incoming(pipeline_state_frame(13, rpid, p1, PipelineState::Completed));
         h1.collect().await.unwrap();
         assert!(t.pipeline_sends().contains(&p1));
@@ -2596,7 +2879,555 @@ mod tests {
         pool.request_session_key().await.unwrap();
         assert_eq!(t.sent().len(), sent_before + 1);
 
+        // Encrypt & decrypt SecureString roundtrip on ConcurrentRunspacePool.
+        let cipher = pool.encrypt_secure_string("TopSecret!").await.unwrap();
+        assert_eq!(
+            pool.decrypt_secure_string(&cipher).await.unwrap(),
+            "TopSecret!"
+        );
+
         pool.close().await.unwrap();
+    }
+
+    #[test]
+    fn concurrent_types_are_send_sync_static() {
+        fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+        fn assert_send_static<T: Send + 'static>() {}
+
+        assert_send_sync_static::<ConcurrentRunspacePool>();
+        assert_send_static::<ConcurrentPipelineHandle>();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_dropped_start_pipeline_before_reply_releases_slot() {
+        let (t, pool, rpid) = open_concurrent_mock(1, ReceiveLimits::default()).await;
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+
+        // Start p1 inside a future that gets dropped immediately once queued
+        // (simulating `tokio::try_join!` sibling failure before `reply_rx` resolves).
+        {
+            let p1_pool = pool.clone();
+            let start_fut =
+                p1_pool.start_pipeline(Pipeline::new("1").__with_forced_pid_for_test(p1));
+            tokio::pin!(start_fut);
+            // Poll once so `acquire_owned` + `cmd_tx.send` complete, then drop before `reply_rx`.
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            let _ = start_fut.as_mut().poll(&mut cx);
+        }
+
+        // Now p2 on a `max_runspaces = 1` pool MUST acquire the slot promptly
+        // rather than deadlocking on an orphaned permit from p1.
+        let h2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.start_pipeline(Pipeline::new("2").__with_forced_pid_for_test(p2)),
+        )
+        .await
+        .expect("dropped start_pipeline must not leak semaphore permit")
+        .unwrap();
+        t.push_incoming(pipeline_state_frame(10, rpid, p2, PipelineState::Completed));
+        h2.collect().await.unwrap();
+        pool.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_failed_stop_signal_still_abandons_and_releases_slot() {
+        let (t, pool, rpid) = open_concurrent_mock(1, ReceiveLimits::default()).await;
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+
+        let mut h1 = pool
+            .start_pipeline(Pipeline::new("slow").__with_forced_pid_for_test(p1))
+            .await
+            .unwrap();
+        // Inject a one-shot failure on `signal_stop_pipeline`.
+        *t.fail_stop_pipeline.lock().unwrap() = Some(PsrpError::protocol("injected stop failure"));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = h1.next_event_with_cancel(&cancel).await.unwrap_err();
+        assert!(err.to_string().contains("injected stop failure"), "{err}");
+        drop(h1);
+
+        // Even though `stop()` errored and set `finished = true`, `next_event_inner`
+        // must have notified `abandon_tx` so `p1` is abandoned and `p2` can run!
+        let h2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.start_pipeline(Pipeline::new("next").__with_forced_pid_for_test(p2)),
+        )
+        .await
+        .expect("failed stop must still abandon pipeline and release slot")
+        .unwrap();
+        assert!(t.abandoned_pipelines().contains(&p1));
+        t.push_incoming(pipeline_state_frame(20, rpid, p2, PipelineState::Completed));
+        h2.collect().await.unwrap();
+        pool.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_abandoned_pipeline_purges_parked_secure_string_host_response() {
+        use crate::clixml::decode::parse_clixml;
+        use crate::clixml::encode::{base64_decode, base64_encode};
+        use crate::crypto::test_support::server_wrap_session_key;
+
+        struct SecretPromptHost;
+
+        #[async_trait]
+        impl PsHost for SecretPromptHost {
+            async fn read_line_as_secure_string(&self) -> Result<String> {
+                Ok("secret-for-abandoned-p1".into())
+            }
+        }
+
+        let t = MockTransport::new();
+        t.push_incoming(pool_state_frame(1, RunspacePoolState::Opened));
+        let raw = RunspacePoolBuilder::new()
+            .max_runspaces(2)
+            .host(Box::new(SecretPromptHost))
+            .open(t.clone())
+            .await
+            .unwrap();
+        let rpid = raw.id();
+        let pool = ConcurrentRunspacePool::new(raw).unwrap();
+
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let h1 = pool
+            .start_pipeline(Pipeline::new("p1").__with_forced_pid_for_test(p1))
+            .await
+            .unwrap();
+        let h2 = pool
+            .start_pipeline(Pipeline::new("p2").__with_forced_pid_for_test(p2))
+            .await
+            .unwrap();
+
+        let sent_before = t.sent().len();
+        // Trigger ReadLineAsSecureString on p1 while no session key exists yet:
+        // host returns plaintext secret -> pool sends PublicKey and parks DeferredHostResponse(p1).
+        let host_call_body = to_clixml(&PsValue::Object(
+            PsObject::new()
+                .with("ci", PsValue::I64(42))
+                .with(
+                    "mi",
+                    PsValue::I64(HostMethodId::ReadLineAsSecureString.to_i64()),
+                )
+                .with("mp", PsValue::List(Vec::new())),
+        ));
+        t.push_incoming(pipeline_msg_frame(
+            10,
+            MessageType::PipelineHostCall,
+            rpid,
+            p1,
+            host_call_body,
+        ));
+
+        // Wait until the driver sends `PublicKey` (proving DeferredHostResponse(p1) is parked).
+        let pubkey_b64 = loop {
+            let sent = t.sent();
+            if sent.len() > sent_before {
+                let mut reasm = Reassembler::new();
+                let mut found = None;
+                for frame in &sent[sent_before..] {
+                    for payload in reasm.feed(frame).unwrap() {
+                        let msg = PsrpMessage::decode(&payload).unwrap();
+                        if msg.message_type == MessageType::PublicKey {
+                            let vals = parse_clixml(&msg.data).unwrap();
+                            found = vals[0]
+                                .as_object()
+                                .and_then(|o| o.get("PublicKey"))
+                                .and_then(PsValue::as_str)
+                                .map(str::to_string);
+                        }
+                    }
+                }
+                if let Some(pk) = found {
+                    break pk;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+
+        // Abandon p1 BEFORE EncryptedSessionKey arrives!
+        drop(h1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(t.abandoned_pipelines().contains(&p1));
+
+        // Now deliver EncryptedSessionKey: driver must NOT try to send a stale
+        // PipelineHostResponse for the abandoned p1, and sibling p2 must stay healthy!
+        let public_blob = base64_decode(&pubkey_b64).unwrap();
+        let encrypted_key = server_wrap_session_key(&public_blob, &[0x55u8; 32]);
+        let reply_body = to_clixml(&PsValue::Object(PsObject::new().with(
+            "EncryptedSessionKey",
+            PsValue::String(base64_encode(&encrypted_key)),
+        )));
+        t.push_incoming(pipeline_msg_frame(
+            50,
+            MessageType::EncryptedSessionKey,
+            rpid,
+            Uuid::nil(),
+            reply_body,
+        ));
+        t.push_incoming(pipeline_msg_frame(
+            51,
+            MessageType::PipelineOutput,
+            rpid,
+            p2,
+            "<S>p2-still-alive</S>".into(),
+        ));
+        t.push_incoming(pipeline_state_frame(52, rpid, p2, PipelineState::Completed));
+
+        let res2 = h2.collect().await.unwrap();
+        assert_eq!(res2.output, vec![PsValue::String("p2-still-alive".into())]);
+        assert!(
+            !t.pipeline_sends().contains(&p1),
+            "stale deferred host response for abandoned p1 must have been purged"
+        );
+        pool.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_stream_ended_handles_partial_fragment_and_non_empty_final_chunk() {
+        let t = MockTransport::new();
+        *t.own_stream_per_pipeline.lock().unwrap() = true;
+        t.push_incoming(pool_state_frame(1, RunspacePoolState::Opened));
+        let raw = RunspacePoolBuilder::new()
+            .max_runspaces(2)
+            .open(t.clone())
+            .await
+            .unwrap();
+        let rpid = raw.id();
+        let pool = ConcurrentRunspacePool::new(raw).unwrap();
+
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let h1 = pool
+            .start_pipeline(Pipeline::new("trunc").__with_forced_pid_for_test(p1))
+            .await
+            .unwrap();
+        let h2 = pool
+            .start_pipeline(Pipeline::new("done-no-state").__with_forced_pid_for_test(p2))
+            .await
+            .unwrap();
+
+        // p1 gets a start-only fragment then PipelineStreamEnded -> must fail
+        // immediately with PsrpError::Fragment and release its slot (never hang!).
+        let partial = Fragment {
+            object_id: 1,
+            fragment_id: 0,
+            start: true,
+            end: false,
+            blob: b"incomplete".to_vec(),
+        }
+        .encode();
+        t.push_incoming_for(p1, partial);
+        t.push_pipeline_stream_ended(p1);
+
+        // p2 gets output with no PipelineState followed by PipelineStreamEnded
+        // -> must synthesize Completed after delivering output!
+        t.push_incoming_for(
+            p2,
+            pipeline_msg_frame(
+                1,
+                MessageType::PipelineOutput,
+                rpid,
+                p2,
+                "<S>final-chunk</S>".into(),
+            ),
+        );
+        t.push_pipeline_stream_ended(p2);
+
+        let (r1, r2) = tokio::join!(h1.collect(), h2.collect());
+        assert!(matches!(r1, Err(PsrpError::Fragment(_))), "{r1:?}");
+        let r2 = r2.unwrap();
+        assert_eq!(r2.output, vec![PsValue::String("final-chunk".into())]);
+        assert_eq!(pool.active_pipelines(), 0);
+        pool.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_tx_channel_is_charged_and_terminal_deliveries_never_drop() {
+        // Open with default limits, then tighten to 32 bytes (< 64): terminal
+        // Error must STILL be delivered instead of being rejected by the cap!
+        let t = MockTransport::new();
+        t.push_incoming(pool_state_frame(1, RunspacePoolState::Opened));
+        let mut raw = RunspacePoolBuilder::new()
+            .max_runspaces(2)
+            .open(t.clone())
+            .await
+            .unwrap();
+        raw.set_receive_limits(ReceiveLimits::default().with_max_pipeline_size(32));
+        let rpid = raw.id();
+        let pool = ConcurrentRunspacePool::new(raw).unwrap();
+        let p1 = Uuid::new_v4();
+        let h1 = pool
+            .start_pipeline(Pipeline::new("tiny").__with_forced_pid_for_test(p1))
+            .await
+            .unwrap();
+
+        // A single message exceeds the 32-byte limit immediately (inside tx, well
+        // before the 64-slot channel fills!).
+        t.push_incoming(pipeline_msg_frame(
+            10,
+            MessageType::PipelineOutput,
+            rpid,
+            p1,
+            "<S>too-big-for-32-bytes</S>".into(),
+        ));
+        let err = h1.collect().await.unwrap_err();
+        assert!(matches!(err, PsrpError::Clixml(_)), "{err:?}");
+        pool.close().await.unwrap();
+
+        // Also test PipelineStopped near the limit does not get dropped.
+        let t2 = MockTransport::new();
+        t2.push_incoming(pool_state_frame(1, RunspacePoolState::Opened));
+        let mut raw2 = RunspacePoolBuilder::new()
+            .max_runspaces(1)
+            .open(t2.clone())
+            .await
+            .unwrap();
+        raw2.set_receive_limits(ReceiveLimits::default().with_max_pipeline_size(300));
+        let rpid2 = raw2.id();
+        let pool2 = ConcurrentRunspacePool::new(raw2).unwrap();
+        let p2 = Uuid::new_v4();
+        let h2 = pool2
+            .start_pipeline(Pipeline::new("near-cap").__with_forced_pid_for_test(p2))
+            .await
+            .unwrap();
+        // Push 2 messages (~270 bytes charged), leaving < 64 bytes of headroom,
+        // then push PipelineStopped.
+        for oid in 10..12u64 {
+            t2.push_incoming(pipeline_msg_frame(
+                oid,
+                MessageType::PipelineOutput,
+                rpid2,
+                p2,
+                format!("<S>{}</S>", "a".repeat(60)),
+            ));
+        }
+        t2.push_pipeline_stopped(p2);
+        let err2 = h2.collect().await.unwrap_err();
+        assert!(matches!(err2, PsrpError::Stopped), "{err2:?}");
+        pool2.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_host_call_validates_pids_and_preserves_fifo_order() {
+        use crate::host::BufferedHost;
+
+        let host = BufferedHost::new();
+        let t = MockTransport::new();
+        t.push_incoming(pool_state_frame(1, RunspacePoolState::Opened));
+        let raw = RunspacePoolBuilder::new()
+            .max_runspaces(2)
+            .host(Box::new(host.clone()))
+            .open(t.clone())
+            .await
+            .unwrap();
+        let rpid = raw.id();
+        let pool = ConcurrentRunspacePool::new(raw).unwrap();
+
+        let p1 = Uuid::new_v4();
+        let unknown = Uuid::new_v4();
+        let h1 = pool
+            .start_pipeline(Pipeline::new("write").__with_forced_pid_for_test(p1))
+            .await
+            .unwrap();
+
+        let write_line_body = |ci: i64, text: &str| {
+            to_clixml(&PsValue::Object(
+                PsObject::new()
+                    .with("ci", PsValue::I64(ci))
+                    .with("mi", PsValue::I64(HostMethodId::WriteLine2.to_i64()))
+                    .with("mp", PsValue::List(vec![PsValue::String(text.into())])),
+            ))
+        };
+
+        // Invalid host calls must be dropped before touching PsHost:
+        // 1. RunspacePoolHostCall with non-nil pid.
+        t.push_incoming(pipeline_msg_frame(
+            10,
+            MessageType::RunspacePoolHostCall,
+            rpid,
+            unknown,
+            write_line_body(1, "spoof-pool"),
+        ));
+        // 2. PipelineHostCall with nil pid.
+        t.push_incoming(pipeline_msg_frame(
+            11,
+            MessageType::PipelineHostCall,
+            rpid,
+            Uuid::nil(),
+            write_line_body(2, "spoof-nil"),
+        ));
+        // 3. PipelineHostCall with unknown pid.
+        t.push_incoming(pipeline_msg_frame(
+            12,
+            MessageType::PipelineHostCall,
+            rpid,
+            unknown,
+            write_line_body(3, "spoof-unknown"),
+        ));
+
+        // 3 valid batched WriteLine calls for p1 must execute in exact FIFO order!
+        let mut batch = Vec::new();
+        batch.extend(pipeline_msg_frame(
+            13,
+            MessageType::PipelineHostCall,
+            rpid,
+            p1,
+            write_line_body(4, "first"),
+        ));
+        batch.extend(pipeline_msg_frame(
+            14,
+            MessageType::PipelineHostCall,
+            rpid,
+            p1,
+            write_line_body(5, "second"),
+        ));
+        batch.extend(pipeline_msg_frame(
+            15,
+            MessageType::PipelineHostCall,
+            rpid,
+            p1,
+            write_line_body(6, "third"),
+        ));
+        t.push_incoming(batch);
+        t.push_incoming(pipeline_state_frame(16, rpid, p1, PipelineState::Completed));
+
+        h1.collect().await.unwrap();
+        // Wait briefly for in-flight host calls to flush.
+        pool.close().await.unwrap();
+        assert_eq!(host.lines(), vec!["first", "second", "third"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_in_flight_host_calls_enforce_aggregate_byte_budget() {
+        struct GateHost {
+            gate: Arc<Notify>,
+            entered: Arc<Notify>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl PsHost for GateHost {
+            async fn write_line(&self, _text: &str) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                self.gate.notified().await;
+            }
+        }
+
+        let gate = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host = GateHost {
+            gate: Arc::clone(&gate),
+            entered: Arc::clone(&entered),
+            calls: Arc::clone(&calls),
+        };
+
+        let t = MockTransport::new();
+        t.push_incoming(pool_state_frame(1, RunspacePoolState::Opened));
+        let raw = RunspacePoolBuilder::new()
+            .max_runspaces(1)
+            .receive_limits(ReceiveLimits::default().with_max_pipeline_size(2048))
+            .host(Box::new(host))
+            .open(t.clone())
+            .await
+            .unwrap();
+        let rpid = raw.id();
+        let pool = ConcurrentRunspacePool::new(raw).unwrap();
+
+        let p1 = Uuid::new_v4();
+        let h1 = pool
+            .start_pipeline(Pipeline::new("host").__with_forced_pid_for_test(p1))
+            .await
+            .unwrap();
+
+        // Each call decodes to ~1300 bytes (< 2048 individually, > 2048 together):
+        // first is spawned and parks on `gate`, second is rejected by aggregate budget!
+        let big_body = |ci: i64| {
+            to_clixml(&PsValue::Object(
+                PsObject::new()
+                    .with("ci", PsValue::I64(ci))
+                    .with("mi", PsValue::I64(HostMethodId::WriteLine2.to_i64()))
+                    .with("mp", PsValue::List(vec![PsValue::String("z".repeat(800))])),
+            ))
+        };
+        t.push_incoming(pipeline_msg_frame(
+            10,
+            MessageType::PipelineHostCall,
+            rpid,
+            p1,
+            big_body(1),
+        ));
+        entered.notified().await;
+        t.push_incoming(pipeline_msg_frame(
+            11,
+            MessageType::PipelineHostCall,
+            rpid,
+            p1,
+            big_body(2),
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "second blocking host call must be rejected when aggregate budget is full"
+        );
+
+        gate.notify_waiters();
+        t.push_incoming(pipeline_state_frame(12, rpid, p1, PipelineState::Completed));
+        h1.collect().await.unwrap();
+        pool.close().await.unwrap();
+    }
+
+    #[cfg(feature = "ssh")]
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_out_of_proc_single_pipeline_message_limit_leaves_sibling_healthy() {
+        use crate::out_of_proc::OutOfProcTransport;
+        use crate::out_of_proc::fake::FakePwsh;
+
+        let (fake, handle) = FakePwsh::new();
+        handle.set_pipelines_run_forever(true);
+
+        let raw = RunspacePoolBuilder::new()
+            .min_runspaces(1)
+            .max_runspaces(2)
+            .receive_limits(ReceiveLimits::default().with_max_message_size(512))
+            .open(OutOfProcTransport::new(fake))
+            .await
+            .unwrap();
+        let pool = ConcurrentRunspacePool::new(raw).unwrap();
+
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let h1 = pool
+            .start_pipeline(Pipeline::new("big").__with_forced_pid_for_test(p1))
+            .await
+            .unwrap();
+        let h2 = pool
+            .start_pipeline(Pipeline::new("small").__with_forced_pid_for_test(p2))
+            .await
+            .unwrap();
+
+        // p1 exceeds max_message_size (512 bytes): must fail ONLY p1 while p2 succeeds!
+        handle.emit_pipeline_output(p1, PsValue::String("x".repeat(2000)));
+        handle.emit_pipeline_output(p2, PsValue::String("p2-ok".into()));
+        handle.emit_pipeline_state(p2, PipelineState::Completed);
+
+        let (r1, r2) = tokio::join!(h1.collect(), h2.collect());
+        assert!(matches!(r1, Err(PsrpError::Fragment(_))), "{r1:?}");
+        let r2 = r2.unwrap();
+        assert_eq!(r2.output, vec![PsValue::String("p2-ok".into())]);
+
+        pool.close().await.unwrap();
+        assert!(
+            handle.violations().is_empty(),
+            "FakePwsh violations: {:?}",
+            handle.violations()
+        );
     }
 
     #[cfg(feature = "ssh")]

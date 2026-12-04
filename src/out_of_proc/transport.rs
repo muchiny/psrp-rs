@@ -4,13 +4,15 @@
 //! operation, and the session already bounds each wait for an
 //! acknowledgement, so this layer adds no timeout of its own.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::session::{OutOfProcSession, Pipe};
-use crate::error::Result;
-use crate::transport::PsrpTransport;
+use crate::error::{PsrpError, Result};
+use crate::transport::{PsrpTransport, RecvChunk};
 
 /// A [`PsrpTransport`] speaking the OutOfProc protocol over a [`Pipe`].
 ///
@@ -19,6 +21,7 @@ use crate::transport::PsrpTransport;
 /// the mutex's `get_mut`, which cannot wait.
 pub(crate) struct OutOfProcTransport<P: Pipe> {
     session: Mutex<OutOfProcSession<P>>,
+    concurrent: AtomicBool,
 }
 
 impl<P: Pipe> OutOfProcTransport<P> {
@@ -26,6 +29,7 @@ impl<P: Pipe> OutOfProcTransport<P> {
     pub(crate) fn new(pipe: P) -> Self {
         Self {
             session: Mutex::new(OutOfProcSession::new(pipe)),
+            concurrent: AtomicBool::new(false),
         }
     }
 
@@ -33,6 +37,7 @@ impl<P: Pipe> OutOfProcTransport<P> {
     pub(crate) fn with_ack_timeout(pipe: P, timeout: std::time::Duration) -> Self {
         Self {
             session: Mutex::new(OutOfProcSession::new(pipe).with_ack_timeout(timeout)),
+            concurrent: AtomicBool::new(false),
         }
     }
 
@@ -56,7 +61,12 @@ impl<P: Pipe> PsrpTransport for OutOfProcTransport<P> {
     }
 
     async fn send_pipeline_fragment(&mut self, bytes: &[u8], pipeline_id: Uuid) -> Result<()> {
-        self.session.get_mut().send(pipeline_id, bytes).await
+        let session = self.session.get_mut();
+        if session.is_concurrent() && !pipeline_id.is_nil() && !session.is_command_open(pipeline_id)
+        {
+            return Err(PsrpError::protocol("no active pipeline command"));
+        }
+        session.send(pipeline_id, bytes).await
     }
 
     /// Never returns an empty chunk: the session guarantees it, and the
@@ -80,8 +90,27 @@ impl<P: Pipe> PsrpTransport for OutOfProcTransport<P> {
             .await
     }
 
+    fn pipeline_has_its_own_stream(&self) -> bool {
+        self.concurrent.load(Ordering::SeqCst)
+    }
+
     fn set_concurrent_mode(&mut self, enabled: bool) {
+        self.concurrent.store(enabled, Ordering::SeqCst);
         self.session.get_mut().set_concurrent_mode(enabled);
+    }
+
+    async fn recv_next_chunk(&mut self) -> Result<RecvChunk> {
+        let session = self.session.get_mut();
+        if session.is_concurrent() {
+            let (pipeline_id, bytes) = session.recv_with_guid().await?;
+            Ok(RecvChunk::Data { pipeline_id, bytes })
+        } else {
+            let bytes = session.recv().await?;
+            Ok(RecvChunk::Data {
+                pipeline_id: None,
+                bytes,
+            })
+        }
     }
 
     async fn signal_stop_pipeline(&mut self, pipeline_id: Uuid) -> Result<()> {
@@ -92,11 +121,12 @@ impl<P: Pipe> PsrpTransport for OutOfProcTransport<P> {
         self.session.get_mut().close_command(pipeline_id).await
     }
 
-    async fn abandon_pipeline_by_id(&mut self, pipeline_id: Uuid) {
+    async fn abandon_pipeline_by_id(&mut self, pipeline_id: Uuid) -> bool {
         let session = self.session.get_mut();
         if session.is_concurrent() {
             let _ = session.close_command(pipeline_id).await;
         }
+        false
     }
 }
 

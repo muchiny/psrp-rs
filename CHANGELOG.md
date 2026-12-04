@@ -23,19 +23,21 @@ this project adheres to [Semantic Versioning](https://semver.org/).
     supports per-pipeline input streaming (`write_input` / `end_input`), real-time
     event streaming (`next_event` / `next_event_with_cancel`), independent
     single-pipeline cancellation, non-blocking concurrent `PsHost` callbacks,
-    coalesced `request_session_key`, concurrent `get_command_metadata`, and
-    per-pipeline overflow buffering bounded by `ReceiveLimits::max_pipeline_size`
-    to prevent head-of-line deadlocks.
+    coalesced `request_session_key`, `encrypt_secure_string` /
+    `decrypt_secure_string`, concurrent `get_command_metadata`, and
+    per-pipeline channel + overflow buffering bounded by
+    `ReceiveLimits::max_pipeline_size` to prevent head-of-line deadlocks.
   - Multi-command transport support: `WinrmPsrpTransport` manages per-command
     WS-Man `CommandId`s, independent `Receive` long-poll streams, independent
-    `Reassembler`s, and per-command stop signals polled concurrently alongside
-    the pool shell stream; `OutOfProcTransport` / `SshPsrpTransport` keep
-    multiple `<Command PSGuid='…'/>` commands open over one SSH channel while
-    preserving strict stop-and-wait `*Ack` framing and per-command `<Signal>` /
-    `<Close>`.
+    `Reassembler`s, asynchronous background draining of abandoned commands, and
+    per-command stop signals polled concurrently alongside the pool shell
+    stream; `OutOfProcTransport` / `SshPsrpTransport` keep multiple
+    `<Command PSGuid='…'/>` commands open over one SSH channel with per-pipeline
+    `Reassembler` fault isolation while preserving strict stop-and-wait `*Ack`
+    framing and per-command `<Signal>` / `<Close>`.
   - Backwards-compatible defaulted `PsrpTransport` hooks (`set_concurrent_mode`,
     `recv_next_chunk`, `signal_stop_pipeline`, `close_pipeline`,
-    `abandon_pipeline_by_id`) and `RecvChunk` enum.
+    `abandon_pipeline_by_id`) and `#[non_exhaustive]` `RecvChunk` enum.
   - Added executable example `examples/concurrent.rs` and `#[ignore]` live
     integration tests `live_winrm_concurrent_pipelines` and
     `live_ssh_concurrent_pipelines`.
