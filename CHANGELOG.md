@@ -6,6 +6,18 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [5.1.0] — 2026-12-05
+
+Backwards-compatible minor release on the `winrm-rs` 3.x line (Rust 1.100).
+Adds concurrent pipelines (`ConcurrentRunspacePool`, `max_runspaces > 1`),
+real-time pipeline event streaming (`PipelineHandle::next_event` /
+`PipelineEvent`), real PowerShell `PsHost` callbacks (`HostInfo`, #52),
+ergonomic builders and synchronous pool reuse (`RunspacePoolBuilder`,
+`BlockingRunspacePool`, `PsValue` conversions), SSH agent authentication
+(`SshAuth::Agent`), an opt-in `<Ref>`-preserving CLIXML graph codec
+(`ClixmlGraph`), and opt-in `kerberos` and `credssp` Cargo features forwarded
+directly to `winrm-rs`.
+
 ### Added
 
 - **Opt-in `kerberos` and `credssp` WinRM authentication features**:
@@ -1230,7 +1242,8 @@ as well as everything below.
 - Fragment layer, message header, basic CLIXML primitives, runspace
   pool, pipeline builder, transport trait, live Vagrant integration.
 
-[Unreleased]: https://github.com/muchiny/psrp-rs/compare/v5.0.0...HEAD
+[Unreleased]: https://github.com/muchiny/psrp-rs/compare/v5.1.0...HEAD
+[5.1.0]: https://github.com/muchiny/psrp-rs/compare/v5.0.0...v5.1.0
 [5.0.0]: https://github.com/muchiny/psrp-rs/compare/v4.0.0...v5.0.0
 [4.0.0]: https://github.com/muchiny/psrp-rs/compare/v3.1.0...v4.0.0
 [3.1.0]: https://github.com/muchiny/psrp-rs/compare/v3.0.0...v3.1.0

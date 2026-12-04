@@ -473,8 +473,8 @@ Passing a limit ends the read with `PsrpError::Fragment` or
 
 ## Roadmap
 
-Everything under [Features](#features) is released (or on `main` for the next
-minor release); [CHANGELOG.md](CHANGELOG.md) has the detail per version.
+Everything under [Features](#features) is released;
+[CHANGELOG.md](CHANGELOG.md) has the detail per version.
 Pipeline input streaming, pool disconnect/reconnect, concurrent pipelines
 (`max_runspaces > 1`), and opt-in `<Ref>`-preserving `ClixmlGraph`
 round-tripping — all once listed here as planned — have shipped.
