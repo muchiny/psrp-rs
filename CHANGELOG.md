@@ -131,8 +131,42 @@ directly to `winrm-rs`.
     server disallows `publickey`, and enforces a finite non-zero
     `SshConfig::connect_timeout` across every step.
 
+### Changed
+
+- Upgraded `rsa` to `0.10.0` (`pkcs1v15`, eliminating `RUSTSEC-2023-0071`),
+  `rand` to `0.10`, and `russh` to `0.65.4` (keeping `ring`, zero
+  `aws-lc-sys`).
+- Wired public `cargo-vet` audit registries (`mozilla`, `bytecode-alliance`,
+  `isrg`, `google`) and made the CI `cargo vet` check blocking alongside the
+  85 % `--all-features` line-coverage gate.
+
 ### Fixed / Security
 
+- **SSH transport hardening**: `HostKeyPolicy::default()` fails closed when
+  neither `HOME` nor `USERPROFILE` resolves to an absolute path and rejects
+  empty `known_hosts` paths; `connect_timeout` is enforced as a single shared
+  deadline across TCP connect, SSH handshake, authentication, and subsystem
+  startup with 30 s keepalives; outer IPv6 brackets are stripped before dialing
+  via `russh::client::connect`; RSA private-key auth negotiates RFC 8332
+  RSA-SHA2 via `best_supported_rsa_hash()`; hashed `known_hosts` verification
+  uses `hmac::Mac::verify_slice` and `black_box`-hardened constant-time
+  comparison.
+- **MS-PSRP protocol, CLIXML, parser, and transport alignment**:
+  - Corrected MS-PSRP §2.2.1 message type codes for `ConnectRunspacePool`
+    (`0x0001_0008`), `RunspacePoolInitData` (`0x0002_100B`), and
+    `ResetRunspaceState` (`0x0002_100C`), stopped emitting the non-standard
+    `CloseRunspacePool` wire message from `close()` (retaining the enum variant
+    for SemVer), and validated pool state preconditions before transitions and
+    pipeline/metadata calls.
+  - CLIXML codec now decodes `<ToString>`, unwraps `<Objs>` roots, preserves
+    `<MS>`/`<Props>` alongside `<LST>`/`<DCT>`, handles self-closing elements
+    and `<Ref/>`, emits XSD/MS-PSRP `INF`/`-INF` for floats, rejects signed hex
+    in `_xHHHH_` escapes, and bounds debug stack usage on deeply nested input.
+  - Tracked WinRM command IDs per pipeline, escaped SOAP fault fields in logs,
+    demultiplexed OutOfProc `<Data>` payloads per `PSGuid`, parsed
+    `CommandMetadata` parameters from both `Dict` and `List`, unwrapped
+    `ProgressRecord` `<Record>` envelopes, and extracted `FieldDescription`
+    names in `HostMethodId::Prompt`.
 - `*HostResponse` error responses (`me`) now serialize the full PowerShell
   `ErrorRecord` wire shape expected by `RemoteHostEncoder.DecodeException` /
   `ErrorRecord.FromPSObjectForRemoting` so rejecting interactive host calls
