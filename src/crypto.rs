@@ -175,6 +175,13 @@ impl ClientSessionKey {
     /// the `PUBLIC_KEY` message using RSAES-PKCS1-v1_5 (RFC 8017 7.2).
     /// CryptoAPI writes that ciphertext little-endian, so it is reversed
     /// before decryption.
+    ///
+    /// Decryption uses PKCS#1 v1.5 implicit rejection
+    /// (`draft-irtf-cfrg-rsa-guidance-10` §7.2): bad padding on an in-range
+    /// 256-byte ciphertext yields a deterministic synthetic plaintext whose
+    /// length is uniform in `0..=245`, so it either fails with the same
+    /// generic unwrap error as a wrong-length key or returns a deterministic
+    /// synthetic 32-byte key that will not match the server's key.
     pub fn decrypt_session_key(&self, blob: &[u8]) -> Result<[u8; 32]> {
         let ciphertext = blob
             .strip_prefix(&SESSION_KEY_BLOB_HEADER)
@@ -712,21 +719,43 @@ mod tests {
                 "header byte {i} not checked"
             );
         }
-        // Ciphertext in the wrong byte order does not unwrap.
-        let mut swapped = good.clone();
-        swapped[12..].reverse();
-        assert!(client.decrypt_session_key(&swapped).is_err());
         // A key of the wrong size is refused even if the padding is valid.
         let short = test_support::server_wrap_raw(&client.public_blob(), &[1u8; 16]);
         let wrong_len = client.decrypt_session_key(&short).unwrap_err().to_string();
-        // A padding failure (wrong byte order) and a wrong plaintext length
-        // must be indistinguishable: no Bleichenbacher-style oracle.
-        let bad_padding = client
-            .decrypt_session_key(&swapped)
+        // An out-of-range RSA representative (2^2048 - 1 > n for every
+        // 2048-bit modulus) deterministically fails inside RSA decryption and
+        // must produce the exact same error text as a wrong plaintext length
+        // (no Bleichenbacher-style oracle).
+        let mut out_of_range = SESSION_KEY_BLOB_HEADER.to_vec();
+        out_of_range.extend_from_slice(&[0xFFu8; SESSION_KEY_BLOCK_LEN]);
+        let rsa_err = client
+            .decrypt_session_key(&out_of_range)
             .unwrap_err()
             .to_string();
-        assert_eq!(wrong_len, bad_padding, "unwrap failures must be uniform");
+        assert_eq!(wrong_len, rsa_err, "unwrap failures must be uniform");
         assert!(!wrong_len.contains("16"), "length leaked: {wrong_len}");
+        // Ciphertext in the wrong byte order must never recover the key.
+        // Under rsa 0.10's PKCS#1 v1.5 implicit rejection
+        // (draft-irtf-cfrg-rsa-guidance-10 §7.2), an in-range ciphertext with
+        // invalid padding returns a deterministic synthetic plaintext of
+        // length AL ∈ 0..=245: when AL != 32 (245/246) or c >= n this returns
+        // the uniform unwrap error; when AL == 32 (1/246) it returns a
+        // deterministic synthetic 32-byte key that never matches `aes`.
+        let mut swapped = good.clone();
+        swapped[12..].reverse();
+        let first = client.decrypt_session_key(&swapped);
+        let second = client.decrypt_session_key(&swapped);
+        match (&first, &second) {
+            (Err(e1), Err(e2)) => {
+                assert_eq!(e1.to_string(), wrong_len, "unwrap failures must be uniform");
+                assert_eq!(e1.to_string(), e2.to_string());
+            }
+            (Ok(k1), Ok(k2)) => {
+                assert_eq!(k1, k2, "implicit rejection must be deterministic");
+                assert_ne!(*k1, aes, "wrong byte order must not recover the key");
+            }
+            _ => panic!("implicit rejection must be deterministic: {first:?} vs {second:?}"),
+        }
     }
 
     #[test]
