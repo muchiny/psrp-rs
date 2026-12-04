@@ -59,7 +59,7 @@ cargo add psrp-rs
 # For SSH transport:
 cargo add psrp-rs --features ssh
 
-# For serde support on PsValue/PsObject:
+# For serde support on PsValue/PsObject/ClixmlGraph:
 cargo add psrp-rs --features serde
 ```
 
@@ -587,7 +587,7 @@ itself; it is now an iterative `O(n*m)` matcher.
 |---|---|---|
 | *(default)* | -- | WinRM transport with NTLMv2/Basic/Certificate auth (via winrm-rs). For Kerberos, also depend on `winrm-rs = { version = "3", features = ["kerberos"] }` |
 | `ssh` | no | SSH transport via `russh`, speaking PowerShell's out-of-process protocol (`pwsh -sshs`, PowerShell 7+) |
-| `serde` | no | `Serialize`/`Deserialize` derives on `PsValue` / `PsObject` |
+| `serde` | no | `Serialize`/`Deserialize` derives on `PsValue` / `PsObject` and `ClixmlGraph` / `GraphObject` / `GraphValue` / `NodeId` |
 
 ## License
 

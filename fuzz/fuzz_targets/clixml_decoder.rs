@@ -16,7 +16,11 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(graph) = parse_clixml_graph(text) {
         let _ = graph.has_cycles();
         let _ = graph.has_shared_refs();
+        let _ = graph.to_ps_values_with_limit(64 * 1024);
         let encoded = to_clixml_graph(&graph);
+        // Re-encoding can exceed `MAX_NESTING_DEPTH` when overwritten
+        // properties re-root a chain deeper than 64 nodes, so `Err` is
+        // permitted; whenever it parses, the root count must be invariant.
         if let Ok(again) = parse_clixml_graph(&encoded) {
             assert_eq!(again.roots().len(), graph.roots().len());
         }

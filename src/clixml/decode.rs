@@ -287,6 +287,10 @@ impl DecoderState {
         Ok(())
     }
 
+    fn remaining_decoded(&self) -> u64 {
+        self.decoded_limit.saturating_sub(self.decoded)
+    }
+
     /// [`charge_size`](Self::charge_size) for a copy this state keeps for
     /// itself (in `refs`, `type_names` or `referenced`): counted while the
     /// document is decoded, given back to the caller's budget at the end.
@@ -708,12 +712,12 @@ fn apply_type_names_ref(
     Ok(())
 }
 
-fn parse_int<T>(reader: &mut Reader<&[u8]>, closing: &str) -> Result<T>
+fn parse_int<T>(reader: &mut Reader<&[u8]>, closing: &str, max_bytes: u64) -> Result<T>
 where
     T: std::str::FromStr,
     <T as std::str::FromStr>::Err: std::fmt::Display,
 {
-    let text = read_text(reader, closing)?;
+    let text = read_text_bounded(reader, closing, max_bytes)?;
     text.trim()
         .parse::<T>()
         .map_err(|err| PsrpError::clixml(format!("{closing}: {err}")))
@@ -769,7 +773,7 @@ fn parse_element(
     let result = match e.name().as_ref() {
         "Obj" => parse_obj_element(reader, e, state),
         "Ref" => parse_ref_element(reader, e, state),
-        _ => parse_scalar_element(reader, e),
+        _ => parse_scalar_element(reader, e, state.remaining_decoded()),
     };
     state.depth = state.depth.saturating_sub(1);
     charge_parsed_element(e.name().as_ref(), result?, state)
@@ -818,14 +822,15 @@ fn parse_ref_element(
 pub(super) fn parse_scalar_element(
     reader: &mut Reader<&[u8]>,
     e: &BytesStart,
+    max_bytes: u64,
 ) -> Result<Option<PsValue>> {
     match e.name().as_ref() {
         "S" => {
-            let text = read_text(reader, "S")?;
+            let text = read_text_bounded(reader, "S", max_bytes)?;
             Ok(Some(PsValue::String(text)))
         }
         "I32" => {
-            let text = read_text(reader, "I32")?;
+            let text = read_text_bounded(reader, "I32", max_bytes)?;
             let v = text
                 .trim()
                 .parse::<i32>()
@@ -833,7 +838,7 @@ pub(super) fn parse_scalar_element(
             Ok(Some(PsValue::I32(v)))
         }
         "I64" => {
-            let text = read_text(reader, "I64")?;
+            let text = read_text_bounded(reader, "I64", max_bytes)?;
             let v = text
                 .trim()
                 .parse::<i64>()
@@ -841,7 +846,7 @@ pub(super) fn parse_scalar_element(
             Ok(Some(PsValue::I64(v)))
         }
         "B" => {
-            let text = read_text(reader, "B")?;
+            let text = read_text_bounded(reader, "B", max_bytes)?;
             let v = match text.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" => true,
                 "false" | "0" => false,
@@ -850,13 +855,13 @@ pub(super) fn parse_scalar_element(
             Ok(Some(PsValue::Bool(v)))
         }
         "Db" => {
-            let text = read_text(reader, "Db")?;
+            let text = read_text_bounded(reader, "Db", max_bytes)?;
             let v =
                 parse_float(text.trim()).map_err(|err| PsrpError::clixml(format!("Db: {err}")))?;
             Ok(Some(PsValue::Double(v)))
         }
         "Sg" => {
-            let text = read_text(reader, "Sg")?;
+            let text = read_text_bounded(reader, "Sg", max_bytes)?;
             let v =
                 parse_float(text.trim()).map_err(|err| PsrpError::clixml(format!("Sg: {err}")))?;
             // `f64` -> `f32` has no `From`/`TryFrom`; rounding to the nearest
@@ -868,18 +873,18 @@ pub(super) fn parse_scalar_element(
             let narrowed = v as f32;
             Ok(Some(PsValue::F32(narrowed)))
         }
-        "SB" => Ok(Some(PsValue::I8(parse_int(reader, "SB")?))),
-        "By" => Ok(Some(PsValue::U8(parse_int(reader, "By")?))),
-        "I16" => Ok(Some(PsValue::I16(parse_int(reader, "I16")?))),
-        "U16" => Ok(Some(PsValue::U16(parse_int(reader, "U16")?))),
-        "U32" => Ok(Some(PsValue::U32(parse_int(reader, "U32")?))),
-        "U64" => Ok(Some(PsValue::U64(parse_int(reader, "U64")?))),
+        "SB" => Ok(Some(PsValue::I8(parse_int(reader, "SB", max_bytes)?))),
+        "By" => Ok(Some(PsValue::U8(parse_int(reader, "By", max_bytes)?))),
+        "I16" => Ok(Some(PsValue::I16(parse_int(reader, "I16", max_bytes)?))),
+        "U16" => Ok(Some(PsValue::U16(parse_int(reader, "U16", max_bytes)?))),
+        "U32" => Ok(Some(PsValue::U32(parse_int(reader, "U32", max_bytes)?))),
+        "U64" => Ok(Some(PsValue::U64(parse_int(reader, "U64", max_bytes)?))),
         "D" => {
-            let text = read_text(reader, "D")?;
+            let text = read_text_bounded(reader, "D", max_bytes)?;
             Ok(Some(PsValue::Decimal(text.trim().to_string())))
         }
         "C" => {
-            let text = read_text(reader, "C")?;
+            let text = read_text_bounded(reader, "C", max_bytes)?;
             // A `[char]` is one UTF-16 code unit on the wire
             // (`XmlConvert.ToString((UInt16)c)`), so half of an emoji comes
             // as `<C>55357</C>`: a surrogate is no `char`, and one of them
@@ -896,46 +901,46 @@ pub(super) fn parse_scalar_element(
             )))
         }
         "BA" => {
-            let text = read_text(reader, "BA")?;
+            let text = read_text_bounded(reader, "BA", max_bytes)?;
             let bytes = super::encode::base64_decode(text.trim())
                 .ok_or_else(|| PsrpError::clixml("BA: invalid base64".to_string()))?;
             Ok(Some(PsValue::Bytes(bytes)))
         }
         "DT" => {
-            let text = read_text(reader, "DT")?;
+            let text = read_text_bounded(reader, "DT", max_bytes)?;
             Ok(Some(PsValue::DateTime(text)))
         }
         "TS" => {
-            let text = read_text(reader, "TS")?;
+            let text = read_text_bounded(reader, "TS", max_bytes)?;
             Ok(Some(PsValue::Duration(text)))
         }
         "G" => {
-            let text = read_text(reader, "G")?;
+            let text = read_text_bounded(reader, "G", max_bytes)?;
             let uuid = uuid::Uuid::parse_str(text.trim())
                 .map_err(|err| PsrpError::clixml(format!("G: {err}")))?;
             Ok(Some(PsValue::Guid(uuid)))
         }
         "Version" => {
-            let text = read_text(reader, "Version")?;
+            let text = read_text_bounded(reader, "Version", max_bytes)?;
             Ok(Some(PsValue::Version(text)))
         }
         "URI" => {
-            let text = read_text(reader, "URI")?;
+            let text = read_text_bounded(reader, "URI", max_bytes)?;
             Ok(Some(PsValue::Uri(text)))
         }
         "XD" => {
-            let text = read_text(reader, "XD")?;
+            let text = read_text_bounded(reader, "XD", max_bytes)?;
             Ok(Some(PsValue::Xml(text)))
         }
         // `SBK` is PowerShell's tag (MS-PSRP 2.2.5.1.23). `SCT` was never
         // one: it is what psrp-rs itself used to write, still accepted so
         // that such output decodes.
         tag @ ("SBK" | "SCT") => {
-            let text = read_text(reader, tag)?;
+            let text = read_text_bounded(reader, tag, max_bytes)?;
             Ok(Some(PsValue::ScriptBlock(text)))
         }
         "SS" => {
-            let text = read_text(reader, "SS")?;
+            let text = read_text_bounded(reader, "SS", max_bytes)?;
             Ok(Some(PsValue::SecureString(text)))
         }
         _ => {
@@ -954,10 +959,9 @@ fn parse_obj_tn(
     state: &mut DecoderState,
 ) -> Result<()> {
     let rid = ref_id_attr(e)?;
-    let names = parse_type_names(reader)?;
-    let size = type_names_size(&names);
-    state.charge_size(size)?;
+    let names = parse_type_names_bounded(reader, &mut state.decoded, state.decoded_limit)?;
     if let Some(rid) = rid {
+        let size = type_names_size(&names);
         state.charge_kept(size.saturating_add(entry_size(&rid)))?;
         state.type_names.insert(rid, names.clone());
     }
@@ -978,8 +982,12 @@ fn parse_obj_tn_ref(
 }
 
 #[inline(never)]
-fn parse_obj_to_string(reader: &mut Reader<&[u8]>, obj: &mut PsObject) -> Result<()> {
-    let text = read_text(reader, "ToString")?;
+fn parse_obj_to_string(
+    reader: &mut Reader<&[u8]>,
+    obj: &mut PsObject,
+    state: &DecoderState,
+) -> Result<()> {
+    let text = read_text_bounded(reader, "ToString", state.remaining_decoded())?;
     obj.to_string = Some(text);
     Ok(())
 }
@@ -1075,7 +1083,7 @@ fn parse_obj_body(reader: &mut Reader<&[u8]>, state: &mut DecoderState) -> Resul
                 tag @ ("MS" | "Props") => parse_member_set(reader, state, &mut obj, tag)?,
                 "TN" => parse_obj_tn(reader, &e, &mut obj, state)?,
                 "TNRef" => parse_obj_tn_ref(reader, &e, &mut obj, state)?,
-                "ToString" => parse_obj_to_string(reader, &mut obj)?,
+                "ToString" => parse_obj_to_string(reader, &mut obj, state)?,
                 tag @ ("LST" | "IE" | "QUE" | "STK") => {
                     parse_obj_list(reader, state, tag, &mut embedded)?;
                 }
@@ -1227,7 +1235,12 @@ fn parse_dict_entry(
     Ok((or_null(key, state)?, or_null(val, state)?))
 }
 
-pub(super) fn parse_type_names(reader: &mut Reader<&[u8]>) -> Result<Vec<String>> {
+pub(super) fn parse_type_names_bounded(
+    reader: &mut Reader<&[u8]>,
+    decoded: &mut u64,
+    decoded_limit: u64,
+) -> Result<Vec<String>> {
+    let header = weight_of_len(std::mem::size_of::<String>());
     let mut out = Vec::new();
     let mut buf = Vec::new();
     loop {
@@ -1236,8 +1249,27 @@ pub(super) fn parse_type_names(reader: &mut Reader<&[u8]>) -> Result<Vec<String>
             .map_err(|e| PsrpError::clixml(e.to_string()))?
         {
             Event::Start(e) if e.name().as_ref() == "T" => {
-                let text = read_text(reader, "T")?;
+                let remaining = decoded_limit.saturating_sub(*decoded);
+                let text = read_text_bounded(reader, "T", remaining)?;
+                let item_cost = header.saturating_add(weight_of_len(text.len()));
+                let next = decoded.saturating_add(item_cost);
+                if next > decoded_limit {
+                    return Err(PsrpError::clixml(format!(
+                        "CLIXML decodes to more than the {decoded_limit}-byte limit"
+                    )));
+                }
+                *decoded = next;
                 out.push(text);
+            }
+            Event::Empty(e) if e.name().as_ref() == "T" => {
+                let next = decoded.saturating_add(header);
+                if next > decoded_limit {
+                    return Err(PsrpError::clixml(format!(
+                        "CLIXML decodes to more than the {decoded_limit}-byte limit"
+                    )));
+                }
+                *decoded = next;
+                out.push(String::new());
             }
             Event::End(e) if e.name().as_ref() == "TN" => break,
             Event::Eof => return Err(PsrpError::clixml("EOF inside <TN>")),
@@ -1248,7 +1280,16 @@ pub(super) fn parse_type_names(reader: &mut Reader<&[u8]>) -> Result<Vec<String>
     Ok(out)
 }
 
-pub(super) fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<String> {
+/// Read element text up to `</closing>`, bounding raw buffered text by
+/// `max_bytes * 7 + 64` (accounting for worst-case 7-byte `_xHHHH_` escapes
+/// and base64 whitespace) so a hostile 100 MiB text node fails immediately
+/// under a tight decode budget rather than allocating the whole payload first.
+pub(super) fn read_text_bounded(
+    reader: &mut Reader<&[u8]>,
+    closing: &str,
+    max_bytes: u64,
+) -> Result<String> {
+    let raw_cap = max_bytes.saturating_mul(7).saturating_add(64);
     let mut out = String::new();
     let mut buf = Vec::new();
     loop {
@@ -1257,6 +1298,11 @@ pub(super) fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<Str
             .map_err(|e| PsrpError::clixml(e.to_string()))?
         {
             Event::Text(t) => {
+                if weight_of_len(out.len().saturating_add(t.len())) > raw_cap {
+                    return Err(PsrpError::clixml(format!(
+                        "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                    )));
+                }
                 out.push_str(&t);
             }
             Event::GeneralRef(r) => {
@@ -1264,11 +1310,23 @@ pub(super) fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<Str
                     .resolve_char_ref()
                     .map_err(|e| PsrpError::clixml(e.to_string()))?
                 {
+                    if weight_of_len(out.len().saturating_add(c.len_utf8())) > raw_cap {
+                        return Err(PsrpError::clixml(format!(
+                            "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                        )));
+                    }
                     out.push(c);
                 } else {
                     let name: &str = r.as_ref();
                     match quick_xml::escape::resolve_predefined_entity(name) {
-                        Some(s) => out.push_str(s),
+                        Some(s) => {
+                            if weight_of_len(out.len().saturating_add(s.len())) > raw_cap {
+                                return Err(PsrpError::clixml(format!(
+                                    "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                                )));
+                            }
+                            out.push_str(s);
+                        }
                         None => {
                             return Err(PsrpError::clixml(format!(
                                 "unknown entity reference &{name};"
@@ -1278,7 +1336,13 @@ pub(super) fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<Str
                 }
             }
             Event::CData(c) => {
-                out.push_str(c.as_ref());
+                let s = c.as_ref();
+                if weight_of_len(out.len().saturating_add(s.len())) > raw_cap {
+                    return Err(PsrpError::clixml(format!(
+                        "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                    )));
+                }
+                out.push_str(s);
             }
             Event::End(e) if e.name().as_ref() == closing => break,
             Event::Eof => {
