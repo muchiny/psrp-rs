@@ -24,26 +24,42 @@ jobs:
         features: ["", "--all-features", "--features ssh", "--features serde", "--features kerberos", "--features credssp"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install krb5 and OpenSSL headers (all-features)
-        if: contains(matrix.features, 'all-features')
+        if: matrix.features == '--all-features'
         run: sudo apt-get update && sudo apt-get install -y libkrb5-dev libssl-dev pkg-config
       - name: Install Kerberos headers (kerberos)
-        if: contains(matrix.features, 'kerberos')
-        run: sudo apt-get update && sudo apt-get install -y libkrb5-dev
+        if: matrix.features == '--features kerberos'
+        run: sudo apt-get update && sudo apt-get install -y libkrb5-dev pkg-config
       - name: Install OpenSSL headers (credssp)
-        if: contains(matrix.features, 'credssp')
+        if: matrix.features == '--features credssp'
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
-      - run: cargo test --locked ${{ matrix.features }}
+      - name: Run tests
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          case "$FEATURES" in
+            "") cargo test --locked ;;
+            --all-features) cargo test --locked --all-features ;;
+            "--features ssh") cargo test --locked --features ssh ;;
+            "--features serde") cargo test --locked --features serde ;;
+            "--features kerberos") cargo test --locked --features kerberos ;;
+            "--features credssp") cargo test --locked --features credssp ;;
+            *) echo "unexpected matrix.features: $FEATURES" >&2; exit 1 ;;
+          esac
 
   coverage:
     name: coverage (92 % default / 85 % all-features)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
           toolchain: stable
@@ -115,6 +131,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
           toolchain: stable
@@ -151,6 +169,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: msrv
         run: echo "version=$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
@@ -162,13 +182,15 @@ jobs:
       # `rust-toolchain.toml` pins `stable`, which would silently defeat
       # the whole point of this job.
       - run: rm -f rust-toolchain.toml
-      - run: cargo check --all-features --all-targets
+      - run: cargo check --locked --all-features --all-targets
 
   audit:
     name: advisories + licences
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16
         with:
           toolchain: stable
