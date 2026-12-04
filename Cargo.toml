@@ -24,7 +24,11 @@ include = [
 
 # docs.rs builds with the default features unless told otherwise: without
 # this, `psrp_rs::ssh` and the serde impls are missing from the published
-# documentation. Not `all-features`: `__internal` is not part of the API.
+# documentation. Not `all-features`: `__internal` is not part of the API,
+# and `kerberos` / `credssp` require system C headers (`libkrb5-dev` /
+# `libssl-dev`) that are not guaranteed on docs.rs (and add no extra public
+# items in psrp-rs: `AuthMethod::Kerberos` and `AuthMethod::CredSsp` are
+# always re-exported).
 [package.metadata.docs.rs]
 features = ["ssh", "serde"]
 
@@ -89,6 +93,12 @@ required-features = ["ssh"]
 default = []
 ssh = ["dep:russh", "dep:hmac", "dep:sha1_hmac", "dep:secrecy"]
 serde = ["dep:serde", "uuid/serde", "indexmap/serde"]
+# Opt-in Kerberos authentication forwarded to `winrm-rs/kerberos`
+# (pulls `cross-krb5` and requires system Kerberos/GSS-API headers at build time).
+kerberos = ["winrm-rs/kerberos"]
+# Opt-in CredSSP double-hop delegation forwarded to `winrm-rs/credssp`
+# (pulls `openssl` and requires system OpenSSL headers at build time).
+credssp = ["winrm-rs/credssp"]
 # Internal-only. Re-exports crate internals needed by `fuzz/` targets
 # through the `internal` module. NOT part of the public API — any item
 # behind this feature may change or disappear without a SemVer bump.

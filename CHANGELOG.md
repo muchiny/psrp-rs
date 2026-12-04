@@ -8,6 +8,14 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Opt-in `kerberos` and `credssp` WinRM authentication features**:
+  - Added Cargo features `kerberos = ["winrm-rs/kerberos"]` and
+    `credssp = ["winrm-rs/credssp"]` so callers can enable Kerberos
+    (`cross-krb5` / system `libkrb5`) or CredSSP double-hop delegation
+    (`openssl` / system `libssl`, verified HTTPS only) directly on `psrp-rs`
+    without adding a direct `winrm-rs` dependency.
+  - Default, `ssh`, and `serde` builds remain free of system C libraries
+    (only transitive `ring`) and free of `aws-lc-sys`.
 - **Opt-in `<Ref>`-preserving CLIXML graph codec (`ClixmlGraph`)**:
   - New types `ClixmlGraph`, `NodeId`, `GraphObject`, and `GraphValue`
     (`#[non_exhaustive]`, redacting `SecureString` in `Debug`), plus

@@ -49,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Shared pool** -- `SharedRunspacePool` for serialized multi-task access behind `Arc<Mutex<_>>`
 - **Blocking wrapper** -- one-shot helpers and reusable `BlockingRunspacePool` for synchronous CLI tools and scripts
 - **SSH transport** -- feature-gated (`--features ssh`) alternative to WinRM via `russh` (password, private key, and SSH agent authentication)
-- **Pure Rust crate** -- `#![forbid(unsafe_code)]`, no C code of its own; the only C in the dependency tree is `ring` (crypto for rustls and `russh`), which needs a C compiler but no system library
+- **Pure Rust default build** -- `#![forbid(unsafe_code)]`, no C code of its own; default, `ssh`, and `serde` builds carry only transitive `ring` (needs a C compiler, no system library). Opt-in `kerberos` (`cross-krb5` / system `libkrb5`) and `credssp` (`openssl` / system `libssl`) forward directly to `winrm-rs`
 
 ## Installation
 
@@ -61,13 +61,21 @@ cargo add psrp-rs --features ssh
 
 # For serde support on PsValue/PsObject/ClixmlGraph:
 cargo add psrp-rs --features serde
+
+# For Kerberos authentication over WinRM (requires system libkrb5 headers at build time + kinit):
+cargo add psrp-rs --features kerberos
+
+# For CredSSP double-hop delegation over WinRM (requires system OpenSSL headers + verified HTTPS):
+cargo add psrp-rs --features credssp
 ```
 
 `psrp-rs` re-exports the `winrm-rs` types it takes (`WinrmClient`,
-`WinrmConfig`, `WinrmClientBuilder`, ...), so the common settings need no
-direct dependency on `winrm-rs`. A crate that imports `winrm_rs` itself
-(for `TlsProvider`, `ProxySessionAuth`, or the `kerberos` feature) must
-use the same major: `winrm-rs = "3"` for `psrp-rs` 5, `"2"` for `psrp-rs` 4.
+`WinrmConfig`, `WinrmClientBuilder`, `AuthMethod`, ...), so the common
+settings — including Kerberos (`--features kerberos`) and CredSSP
+(`--features credssp`) — need no direct dependency on `winrm-rs`. A crate
+that imports `winrm_rs` itself (for `TlsProvider` or `ProxySessionAuth`)
+must use the same major: `winrm-rs = "3"` for `psrp-rs` 5, `"2"` for
+`psrp-rs` 4.
 
 ### Upgrading to 5.0
 
@@ -483,10 +491,10 @@ round-tripping — all once listed here as planned — have shipped.
 | Host callbacks | `PsHost` trait + MS-PSRP `HostInfo` | `PSHost` class | `PSHost` |
 | Session-key crypto | RSA + AES (pure Rust) | yes | built-in |
 | SSH transport | `russh` (feature-gated) | no (WSMan only) | built-in |
-| Auth methods | NTLMv2, Basic, Certificate (via winrm-rs); Kerberos with `winrm-rs`'s `kerberos` feature | NTLM, Basic, Kerberos, CredSSP | all |
+| Auth methods | NTLMv2, Basic, Certificate; opt-in Kerberos (`--features kerberos`) and CredSSP (`--features credssp`) via `winrm-rs` | NTLM, Basic, Kerberos, CredSSP | all |
 | TLS backend | rustls (`ring`, private to the client unless the application installed a provider) | OpenSSL | SChannel / OpenSSL |
 | Binary size | single static binary | interpreter | runtime |
-| C dependencies | `ring` only (transitive, no system library) | OpenSSL | CLR |
+| C dependencies | `ring` only in default / `ssh` / `serde` (no system library); system `libkrb5` with `kerberos`, system OpenSSL with `credssp` | OpenSSL | CLR |
 
 ## Contributing
 
@@ -585,9 +593,11 @@ itself; it is now an iterative `O(n*m)` matcher.
 
 | Feature | Default | Description |
 |---|---|---|
-| *(default)* | -- | WinRM transport with NTLMv2/Basic/Certificate auth (via winrm-rs). For Kerberos, also depend on `winrm-rs = { version = "3", features = ["kerberos"] }` |
+| *(default)* | -- | WinRM transport with NTLMv2/Basic/Certificate auth (via `winrm-rs`); pure Rust + transitive `ring` only |
 | `ssh` | no | SSH transport via `russh`, speaking PowerShell's out-of-process protocol (`pwsh -sshs`, PowerShell 7+) |
 | `serde` | no | `Serialize`/`Deserialize` derives on `PsValue` / `PsObject` and `ClixmlGraph` / `GraphObject` / `GraphValue` / `NodeId` |
+| `kerberos` | no | Forwards `winrm-rs/kerberos` (`cross-krb5`, requires system Kerberos/GSS-API headers at build time and a valid `kinit` ticket) |
+| `credssp` | no | Forwards `winrm-rs/credssp` (experimental double-hop delegation; links system OpenSSL via `openssl-sys`, requires verified HTTPS, delegates cleartext password — use only toward trusted hosts) |
 
 ## License
 

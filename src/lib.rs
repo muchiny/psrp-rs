@@ -62,8 +62,25 @@
 //! disconnect and reconnect over WinRM ([`RunspacePool::disconnect`],
 //! [`DisconnectedPool::reconnect`]), the session-key exchange for
 //! `SecureString`, and synchronous wrappers in the [`blocking`] module
-//! ([`BlockingRunspacePool`]). An SSH transport (password, private key, and
-//! SSH agent authentication) sits behind the `ssh` feature.
+//! ([`BlockingRunspacePool`]).
+//!
+//! # Cargo features
+//!
+//! - **`ssh`** -- SSH transport (`pwsh -sshs`, PowerShell 7+) via `russh`
+//!   (password, private key, and SSH agent authentication).
+//! - **`serde`** -- `Serialize` / `Deserialize` derives on [`PsValue`],
+//!   [`PsObject`], [`ClixmlGraph`], [`GraphObject`], [`GraphValue`], and
+//!   [`NodeId`].
+//! - **`kerberos`** -- Opt-in Kerberos authentication over WinRM, forwarded
+//!   to `winrm-rs/kerberos` (`cross-krb5`, requires system Kerberos/GSS-API
+//!   development headers at build time and a valid ticket via `kinit`).
+//! - **`credssp`** -- Opt-in CredSSP double-hop delegation over WinRM,
+//!   forwarded to `winrm-rs/credssp` (links system OpenSSL via `openssl-sys`,
+//!   requires verified HTTPS, and delegates cleartext credentials — use only
+//!   toward trusted hosts).
+//!
+//! Default, `ssh`, and `serde` builds have no system C library dependencies
+//! (only transitive `ring`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]

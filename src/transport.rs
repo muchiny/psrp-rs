@@ -1162,10 +1162,10 @@ enum Poll {
 /// therefore at most 3 × (`operation_timeout_secs` + 10 s), 210 s with the
 /// defaults.
 ///
-/// With winrm-rs's `credssp` feature, a CredSSP exchange that runs out of
-/// time is a `Timeout` too, and the last one of its handshake may have
-/// left the Receive running on the server: the retry then cannot get that
-/// answer back, and the pool fails on the next message instead.
+/// With the `credssp` feature (forwarded to `winrm-rs/credssp`), a CredSSP
+/// exchange that runs out of time is a `Timeout` too, and the last one of its
+/// handshake may have left the Receive running on the server: the retry then
+/// cannot get that answer back, and the pool fails on the next message instead.
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 
 /// The client-side timeouts `recv_chunk` met in a row.
@@ -3100,5 +3100,140 @@ mod classify_tests {
             assert_eq!(g.signalled_cmds, vec![p1_str]);
         }
         let _ = server_task.await;
+    }
+
+    #[cfg(feature = "kerberos")]
+    #[tokio::test]
+    async fn kerberos_feature_activates_winrm_kerberos_path() {
+        // Bind then drop an ephemeral loopback port so no server is listening
+        // and the attempt stays strictly local and deterministic.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let client = WinrmClient::new(
+            WinrmConfig {
+                port: Some(port),
+                auth_method: AuthMethod::Kerberos,
+                encryption: EncryptionMode::Never,
+                max_retries: 0,
+                ..WinrmConfig::http()
+            },
+            WinrmCredentials::new("", "", ""),
+        )
+        .unwrap();
+
+        let err = super::WinrmPsrpTransport::open(&client, "127.0.0.1", b"AAAA")
+            .await
+            .unwrap_err();
+        // When `kerberos` is enabled, `winrm-rs` must NOT reject the request
+        // with the missing-feature `WinrmError::Config`.
+        assert!(
+            !matches!(&err, PsrpError::Winrm(WinrmError::Config(msg)) if msg.contains("kerberos")),
+            "expected kerberos feature to be active, got {err:?}"
+        );
+    }
+
+    #[cfg(not(feature = "kerberos"))]
+    #[tokio::test]
+    async fn kerberos_without_feature_returns_config_error() {
+        let client = WinrmClient::new(
+            WinrmConfig {
+                port: Some(5985),
+                auth_method: AuthMethod::Kerberos,
+                encryption: EncryptionMode::Never,
+                max_retries: 0,
+                ..WinrmConfig::http()
+            },
+            WinrmCredentials::new("", "", ""),
+        )
+        .unwrap();
+
+        let err = super::WinrmPsrpTransport::open(&client, "127.0.0.1", b"AAAA")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, PsrpError::Winrm(WinrmError::Config(msg)) if msg.contains("kerberos")),
+            "expected missing kerberos feature error, got {err:?}"
+        );
+    }
+
+    #[cfg(feature = "credssp")]
+    #[tokio::test]
+    async fn credssp_feature_activates_and_keeps_tls_safety_checks() {
+        // CredSSP must still refuse plain HTTP and `accept_invalid_certs = true`.
+        let http_err = WinrmClient::new(
+            WinrmConfig {
+                auth_method: AuthMethod::CredSsp,
+                ..WinrmConfig::http()
+            },
+            WinrmCredentials::new("user", "pass", ""),
+        )
+        .err()
+        .expect("CredSSP over plain HTTP must fail");
+        assert!(matches!(http_err, WinrmError::Config(_)), "{http_err:?}");
+
+        let insecure_err = WinrmClient::new(
+            WinrmConfig {
+                auth_method: AuthMethod::CredSsp,
+                accept_invalid_certs: true,
+                ..WinrmConfig::https()
+            },
+            WinrmCredentials::new("user", "pass", ""),
+        )
+        .err()
+        .expect("CredSSP with accept_invalid_certs must fail");
+        assert!(
+            matches!(insecure_err, WinrmError::Config(_)),
+            "{insecure_err:?}"
+        );
+
+        // Verified HTTPS client enters the CredSSP transport path (fails at
+        // loopback TCP connect rather than the missing-feature Config error).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let client = WinrmClient::new(
+            WinrmConfig {
+                port: Some(port),
+                auth_method: AuthMethod::CredSsp,
+                max_retries: 0,
+                ..WinrmConfig::https()
+            },
+            WinrmCredentials::new("user", "pass", ""),
+        )
+        .unwrap();
+
+        let err = super::WinrmPsrpTransport::open(&client, "127.0.0.1", b"AAAA")
+            .await
+            .unwrap_err();
+        assert!(
+            !matches!(&err, PsrpError::Winrm(WinrmError::Config(msg)) if msg.contains("credssp")),
+            "expected credssp feature to be active, got {err:?}"
+        );
+    }
+
+    #[cfg(not(feature = "credssp"))]
+    #[tokio::test]
+    async fn credssp_without_feature_returns_config_error() {
+        let client = WinrmClient::new(
+            WinrmConfig {
+                port: Some(5986),
+                auth_method: AuthMethod::CredSsp,
+                max_retries: 0,
+                ..WinrmConfig::https()
+            },
+            WinrmCredentials::new("user", "pass", ""),
+        )
+        .unwrap();
+
+        let err = super::WinrmPsrpTransport::open(&client, "127.0.0.1", b"AAAA")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, PsrpError::Winrm(WinrmError::Config(msg)) if msg.contains("credssp")),
+            "expected missing credssp feature error, got {err:?}"
+        );
     }
 }
