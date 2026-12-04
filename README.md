@@ -34,7 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Features
 
-- **Typed PowerShell objects** -- Output stream returns `PsValue` / `PsObject` with properties, not raw strings
+- **Typed PowerShell objects & `<Ref>` graphs** -- Output stream returns `PsValue` / `PsObject` with properties, not raw strings; opt-in `ClixmlGraph` (`parse_clixml_graph` / `to_clixml_graph`) preserves shared `<Ref>` object identity and cycles in `O(V + E)` memory
 - **All 7 PSRP streams & real-time streaming** -- Output, Error, Warning, Verbose, Debug, Information, Progress, each isolated, collected into `PipelineResult` or streamed incrementally via `PipelineHandle::next_event` / `PipelineEvent`
 - **Pipeline builder** -- compose multi-command pipelines with named parameters (`Command::with_param`), positional arguments, and switches
 - **Pipeline input** -- stream objects into a running pipeline (`Pipeline::with_input`, `PipelineHandle::write_input`)
@@ -376,6 +376,30 @@ in a `static` (a `OnceLock`, or `Box::leak`); otherwise join the handles in
 one task, as above. Either way the pipelines run one after the other:
 the wrapper is a mutex around the pool, not concurrent execution.
 
+### Preserving shared `<Ref>` identity and cycles (`ClixmlGraph`)
+
+The default `parse_clixml` / `to_clixml` API produces simple owned `PsValue`
+trees (resolving `<Ref>` by copying and breaking cycles to `Null`). When you
+need to preserve shared object identity or round-trip cyclic graphs with
+`<Ref RefId="…"/>` edges, use the opt-in `ClixmlGraph` arena API:
+
+```rust
+use psrp_rs::{ClixmlGraph, GraphObject, GraphValue, parse_clixml_graph, to_clixml_graph};
+
+let mut graph = ClixmlGraph::new();
+let shared = graph.add_object(GraphObject::new().with("Name", "item"));
+let root = graph.add_object(GraphObject::new().with("A", shared).with("B", shared));
+graph.add_root(root);
+
+let xml = to_clixml_graph(&graph); // emits `<Ref N="B" RefId="1"/>`
+let decoded = parse_clixml_graph(&xml)?;
+assert!(decoded.has_shared_refs());
+assert!(!decoded.has_cycles());
+
+// Materialize acyclic graphs back into plain `PsValue` trees when needed:
+let values = decoded.to_ps_values()?;
+```
+
 ## Configuration
 
 `psrp-rs` reuses [`WinrmConfig`](https://docs.rs/winrm-rs/3/winrm_rs/struct.WinrmConfig.html)
@@ -443,12 +467,9 @@ Passing a limit ends the read with `PsrpError::Fragment` or
 
 Everything under [Features](#features) is released (or on `main` for the next
 minor release); [CHANGELOG.md](CHANGELOG.md) has the detail per version.
-Pipeline input streaming, pool disconnect/reconnect, and concurrent pipelines
-(`max_runspaces > 1`), once listed here as planned, have shipped. Still open:
-
-| Item | Status |
-|---|---|
-| CLIXML `<Ref>` round-tripping: opt-in `ClixmlGraph` preserving shared identity | Planned |
+Pipeline input streaming, pool disconnect/reconnect, concurrent pipelines
+(`max_runspaces > 1`), and opt-in `<Ref>`-preserving `ClixmlGraph`
+round-tripping — all once listed here as planned — have shipped.
 
 ## Comparison
 

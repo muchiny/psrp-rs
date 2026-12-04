@@ -348,6 +348,59 @@ async fn concurrent_runspace_pool_runs_two_pipelines_interleaved() {
     assert!(*transport.closed.lock().unwrap());
 }
 
+#[test]
+fn clixml_graph_preserves_shared_refs_and_cycles_through_public_api() {
+    use psrp_rs::{ClixmlGraph, GraphObject, GraphValue, parse_clixml_graph, to_clixml_graph};
+
+    let mut graph = ClixmlGraph::new();
+    let shared = graph.add_object(
+        GraphObject::new()
+            .with_type_names(["Demo.Item", "System.Object"])
+            .with("Name", "shared"),
+    );
+    let container = graph.add_object(
+        GraphObject::new()
+            .with("Left", shared)
+            .with("Right", shared),
+    );
+    graph
+        .get_mut(shared)
+        .unwrap()
+        .properties
+        .insert("Owner".into(), GraphValue::Ref(container));
+    graph.add_root(container);
+
+    assert!(graph.has_shared_refs());
+    assert!(graph.has_cycles());
+
+    let xml = to_clixml_graph(&graph);
+    assert!(xml.contains(r#"<Ref N="Right" RefId="1"/>"#), "{xml}");
+    assert!(xml.contains(r#"<Ref N="Owner" RefId="0"/>"#), "{xml}");
+
+    let decoded = parse_clixml_graph(&xml).unwrap();
+    assert!(decoded.has_shared_refs());
+    assert!(decoded.has_cycles());
+    let root_id = decoded.roots()[0].as_ref().unwrap();
+    let root_obj = decoded.get(root_id).unwrap();
+    let left = root_obj.get("Left").and_then(GraphValue::as_ref).unwrap();
+    let right = root_obj.get("Right").and_then(GraphValue::as_ref).unwrap();
+    assert_eq!(left, right);
+    let shared_obj = decoded.get(left).unwrap();
+    assert_eq!(
+        shared_obj.get("Name").and_then(GraphValue::as_str),
+        Some("shared")
+    );
+    assert_eq!(shared_obj.type_names, ["Demo.Item", "System.Object"]);
+    assert_eq!(
+        shared_obj.get("Owner").and_then(GraphValue::as_ref),
+        Some(root_id)
+    );
+    // Re-encoding the decoded graph reaches an exact fixed point.
+    let reencoded = to_clixml_graph(&decoded);
+    assert_eq!(reencoded, xml);
+    assert_eq!(parse_clixml_graph(&reencoded).unwrap(), decoded);
+}
+
 /// Live integration test against a real Windows host. Gated by env vars
 /// so it never runs in CI by default.
 #[tokio::test]

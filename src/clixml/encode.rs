@@ -143,7 +143,7 @@ fn write_container_body(out: &mut String, value: &PsValue, alloc: &RefIdAllocato
     }
 }
 
-fn format_float(v: f64) -> String {
+pub(super) fn format_float(v: f64) -> String {
     if v.is_nan() {
         "NaN".into()
     } else if v.is_infinite() {
@@ -157,7 +157,13 @@ fn format_float(v: f64) -> String {
     }
 }
 
-fn write_simple(out: &mut String, tag: &str, body: &str, name: Option<&str>, self_close: bool) {
+pub(super) fn write_simple(
+    out: &mut String,
+    tag: &str,
+    body: &str,
+    name: Option<&str>,
+    self_close: bool,
+) {
     if self_close {
         if let Some(n) = name {
             out.push('<');

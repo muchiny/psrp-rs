@@ -6,12 +6,22 @@
 //! `<Ref>` chains, `_xHHHH_` escapes, CDATA, BOMs and deep nesting.
 
 use libfuzzer_sys::fuzz_target;
-use psrp_rs::clixml::{parse_clixml, to_clixml};
+use psrp_rs::clixml::{parse_clixml, parse_clixml_graph, to_clixml, to_clixml_graph};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
     };
+
+    if let Ok(graph) = parse_clixml_graph(text) {
+        let _ = graph.has_cycles();
+        let _ = graph.has_shared_refs();
+        let encoded = to_clixml_graph(&graph);
+        if let Ok(again) = parse_clixml_graph(&encoded) {
+            assert_eq!(again.roots().len(), graph.roots().len());
+        }
+    }
+
     let Ok(values) = parse_clixml(text) else {
         return;
     };

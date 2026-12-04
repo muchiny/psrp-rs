@@ -49,7 +49,9 @@
 //!
 //! # Scope
 //!
-//! Covered: the fragment and CLIXML codecs, opening a pool
+//! Covered: the fragment and CLIXML codecs (both tree-based [`parse_clixml`] /
+//! [`to_clixml`] and opt-in `<Ref>`-preserving [`ClixmlGraph`] via
+//! [`parse_clixml_graph`] / [`to_clixml_graph`]), opening a pool
 //! ([`RunspacePool::open_winrm`], [`RunspacePoolBuilder`]), running scripts or
 //! [`Pipeline`]s sequentially or concurrently up to `max_runspaces` on one
 //! session ([`ConcurrentRunspacePool`], [`ConcurrentPipelineHandle`]), every
@@ -62,12 +64,6 @@
 //! `SecureString`, and synchronous wrappers in the [`blocking`] module
 //! ([`BlockingRunspacePool`]). An SSH transport (password, private key, and
 //! SSH agent authentication) sits behind the `ssh` feature.
-//!
-//! Not there yet:
-//!
-//! - `<Ref>`-preserving CLIXML: the decoder resolves a `<Ref>` to a copy and
-//!   the encoder writes every object in full, so shared identity does not
-//!   survive a round trip.
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
@@ -116,7 +112,9 @@ pub mod transport;
 
 pub use blocking::BlockingRunspacePool;
 pub use clixml::{
-    MAX_NESTING_DEPTH, PsObject, PsValue, RefIdAllocator, parse_clixml, ps_host_info, to_clixml,
+    ClixmlGraph, GraphObject, GraphValue, MAX_NESTING_DEPTH, NodeId, PsObject, PsValue,
+    RefIdAllocator, parse_clixml, parse_clixml_graph, parse_clixml_graph_with_limit, ps_host_info,
+    to_clixml, to_clixml_graph,
 };
 pub use concurrent::{ConcurrentPipelineHandle, ConcurrentRunspacePool};
 pub use crypto::{ClientSessionKey, SessionKey};

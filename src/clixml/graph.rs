@@ -1,0 +1,2151 @@
+//! Opt-in graph representation of CLIXML (MS-PSRP §2.2.5) preserving `<Ref>`
+//! shared object identity and cyclic references.
+//!
+//! The default [`parse_clixml`](super::parse_clixml) / [`to_clixml`](super::to_clixml)
+//! API represents decoded documents as owned [`PsValue`](super::PsValue) trees:
+//! `<Ref RefId="…"/>` is resolved by cloning the target object (breaking cycles
+//! to `Null`), and encoding writes every object inline. That is ergonomic and
+//! lightweight for the vast majority of PowerShell scripts.
+//!
+//! When shared object identity or cyclic graphs matter — for instance when
+//! inspecting or round-tripping PowerShell graphs with `<Ref RefId="…"/>`
+//! edges, DAG diamonds, or self-referential objects — use [`parse_clixml_graph`]
+//! and [`to_clixml_graph`]:
+//!
+//! * Every `<Obj>` element allocates one [`NodeId`] in [`ClixmlGraph`]'s arena
+//!   **before** its body is parsed, so both DAG diamonds (`[Ref(0), Ref(0)]`)
+//!   and cycles (`0.Self -> Ref(0)`, `0 -> 1 -> 0`) are decoded in `O(V + E)`
+//!   memory with zero cloning amplification.
+//! * Encoding with [`to_clixml_graph`] is iterative (zero recursion, immune to
+//!   stack overflow on deep or cyclic graphs), writes each [`NodeId`] once as
+//!   `<Obj RefId="…">`, emits `<Ref RefId="…"/>` for every subsequent or cyclic
+//!   occurrence, and deduplicates repeated `<TN>` lists via `<TNRef RefId="…"/>`.
+//! * Decoding enforces the exact same untrusted-input bounds as
+//!   [`parse_clixml`](super::parse_clixml): [`MAX_NESTING_DEPTH`],
+//!   [`DEFAULT_MAX_DECODED_SIZE`] (or a caller-supplied limit via
+//!   [`parse_clixml_graph_with_limit`]), `<TNRef>` expansion budgets, and
+//!   quadratic-attribute protection.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+use indexmap::IndexMap;
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
+use uuid::Uuid;
+
+use super::decode::{
+    DEFAULT_MAX_DECODED_SIZE, MAX_NESTING_DEPTH, entry_size, eof_error, name_attr,
+    nesting_depth_error, node_size as ps_node_size, own_size as ps_own_size, parse_scalar_element,
+    parse_type_names, read_text, read_xml_event, ref_id_attr, skip_to_end, type_names_budget,
+    type_names_size, type_names_weight, weight_of_len,
+};
+use super::encode::{
+    RefIdAllocator, base64_encode, escape, escape_attr, format_float, write_simple,
+};
+use super::{PsObject, PsValue};
+use crate::error::{PsrpError, Result};
+
+/// Arena handle referencing a [`GraphObject`] stored inside a [`ClixmlGraph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(transparent)
+)]
+pub struct NodeId(usize);
+
+impl NodeId {
+    /// Zero-based index of this node inside [`ClixmlGraph::nodes`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// A CLIXML value inside a [`ClixmlGraph`], where `<Obj>` references are kept
+/// as [`GraphValue::Ref`] edges rather than cloned inline.
+///
+/// `Debug` prints every variant as a derive would, except
+/// [`SecureString`](Self::SecureString), which is redacted as
+/// `SecureString(<redacted>)`.
+#[derive(Clone, PartialEq)]
+#[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum GraphValue {
+    /// `<Nil/>` or a missing / dangling `<Ref>`.
+    Null,
+    /// `<B>true</B>` / `<B>false</B>`.
+    Bool(bool),
+    /// `<SB>…</SB>`.
+    I8(i8),
+    /// `<By>…</By>`.
+    U8(u8),
+    /// `<I16>…</I16>`.
+    I16(i16),
+    /// `<U16>…</U16>`.
+    U16(u16),
+    /// `<I32>…</I32>`.
+    I32(i32),
+    /// `<U32>…</U32>`.
+    U32(u32),
+    /// `<I64>…</I64>`.
+    I64(i64),
+    /// `<U64>…</U64>`.
+    U64(u64),
+    /// `<Sg>…</Sg>`.
+    F32(f32),
+    /// `<Db>…</Db>`.
+    Double(f64),
+    /// `<D>…</D>`.
+    Decimal(String),
+    /// `<C>…</C>`.
+    Char(char),
+    /// `<S>…</S>`.
+    String(String),
+    /// `<BA>…</BA>`.
+    Bytes(Vec<u8>),
+    /// `<DT>…</DT>`.
+    DateTime(String),
+    /// `<TS>…</TS>`.
+    Duration(String),
+    /// `<G>…</G>`.
+    Guid(Uuid),
+    /// `<Version>…</Version>`.
+    Version(String),
+    /// `<URI>…</URI>`.
+    Uri(String),
+    /// `<XD>…</XD>`.
+    Xml(String),
+    /// `<SBK>…</SBK>`.
+    ScriptBlock(String),
+    /// `<SS>…</SS>` (redacted in `Debug` and `Display`).
+    SecureString(String),
+    /// `<LST>` / `<IE>` / `<QUE>` / `<STK>`.
+    List(Vec<GraphValue>),
+    /// `<DCT>` with `<En>` / `<Key>` / `<Value>` entries.
+    Dict(Vec<(GraphValue, GraphValue)>),
+    /// Shared reference to a [`GraphObject`] stored in the enclosing
+    /// [`ClixmlGraph`].
+    Ref(NodeId),
+}
+
+impl std::fmt::Debug for GraphValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn tuple(
+            f: &mut std::fmt::Formatter<'_>,
+            name: &str,
+            field: &dyn std::fmt::Debug,
+        ) -> std::fmt::Result {
+            f.debug_tuple(name).field(field).finish()
+        }
+        match self {
+            Self::Null => f.write_str("Null"),
+            Self::Bool(v) => tuple(f, "Bool", v),
+            Self::I8(v) => tuple(f, "I8", v),
+            Self::U8(v) => tuple(f, "U8", v),
+            Self::I16(v) => tuple(f, "I16", v),
+            Self::U16(v) => tuple(f, "U16", v),
+            Self::I32(v) => tuple(f, "I32", v),
+            Self::U32(v) => tuple(f, "U32", v),
+            Self::I64(v) => tuple(f, "I64", v),
+            Self::U64(v) => tuple(f, "U64", v),
+            Self::F32(v) => tuple(f, "F32", v),
+            Self::Double(v) => tuple(f, "Double", v),
+            Self::Decimal(v) => tuple(f, "Decimal", v),
+            Self::Char(v) => tuple(f, "Char", v),
+            Self::String(v) => tuple(f, "String", v),
+            Self::Bytes(v) => tuple(f, "Bytes", v),
+            Self::DateTime(v) => tuple(f, "DateTime", v),
+            Self::Duration(v) => tuple(f, "Duration", v),
+            Self::Guid(v) => tuple(f, "Guid", v),
+            Self::Version(v) => tuple(f, "Version", v),
+            Self::Uri(v) => tuple(f, "Uri", v),
+            Self::Xml(v) => tuple(f, "Xml", v),
+            Self::ScriptBlock(v) => tuple(f, "ScriptBlock", v),
+            Self::SecureString(_) => tuple(f, "SecureString", &format_args!("<redacted>")),
+            Self::List(v) => tuple(f, "List", v),
+            Self::Dict(v) => tuple(f, "Dict", v),
+            Self::Ref(v) => tuple(f, "Ref", v),
+        }
+    }
+}
+
+impl GraphValue {
+    /// True when this value is [`GraphValue::Null`].
+    #[must_use]
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    /// Return the referenced [`NodeId`] if this value is [`GraphValue::Ref`].
+    #[must_use]
+    pub fn as_ref(&self) -> Option<NodeId> {
+        if let Self::Ref(id) = self {
+            Some(*id)
+        } else {
+            None
+        }
+    }
+
+    /// Get a string if this value is a string-like scalar variant.
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s)
+            | Self::Version(s)
+            | Self::Uri(s)
+            | Self::Xml(s)
+            | Self::ScriptBlock(s)
+            | Self::Decimal(s)
+            | Self::DateTime(s)
+            | Self::Duration(s)
+            | Self::SecureString(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Get an `i32` if this value is an integer variant fitting in `i32`.
+    #[must_use]
+    pub fn as_i32(&self) -> Option<i32> {
+        match self {
+            Self::I8(v) => Some(i32::from(*v)),
+            Self::I16(v) => Some(i32::from(*v)),
+            Self::I32(v) => Some(*v),
+            Self::I64(v) => i32::try_from(*v).ok(),
+            Self::U8(v) => Some(i32::from(*v)),
+            Self::U16(v) => Some(i32::from(*v)),
+            Self::U32(v) => i32::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+
+    /// Get an `i64` if this value is an integer variant fitting in `i64`.
+    #[must_use]
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::I8(v) => Some(i64::from(*v)),
+            Self::I16(v) => Some(i64::from(*v)),
+            Self::I32(v) => Some(i64::from(*v)),
+            Self::I64(v) => Some(*v),
+            Self::U8(v) => Some(i64::from(*v)),
+            Self::U16(v) => Some(i64::from(*v)),
+            Self::U32(v) => Some(i64::from(*v)),
+            Self::U64(v) => i64::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+
+    /// Get a `bool` if this value is [`GraphValue::Bool`].
+    #[must_use]
+    pub fn as_bool(&self) -> Option<bool> {
+        if let Self::Bool(v) = self {
+            Some(*v)
+        } else {
+            None
+        }
+    }
+
+    /// Access elements if this value is [`GraphValue::List`].
+    #[must_use]
+    pub fn as_list(&self) -> Option<&[GraphValue]> {
+        if let Self::List(items) = self {
+            Some(items.as_slice())
+        } else {
+            None
+        }
+    }
+
+    /// Access entries if this value is [`GraphValue::Dict`].
+    #[must_use]
+    pub fn as_dict(&self) -> Option<&[(GraphValue, GraphValue)]> {
+        if let Self::Dict(entries) = self {
+            Some(entries.as_slice())
+        } else {
+            None
+        }
+    }
+}
+
+impl From<NodeId> for GraphValue {
+    fn from(id: NodeId) -> Self {
+        Self::Ref(id)
+    }
+}
+
+impl From<&str> for GraphValue {
+    fn from(v: &str) -> Self {
+        Self::String(v.to_owned())
+    }
+}
+
+impl From<String> for GraphValue {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+
+impl From<bool> for GraphValue {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+impl From<i32> for GraphValue {
+    fn from(v: i32) -> Self {
+        Self::I32(v)
+    }
+}
+
+impl From<i64> for GraphValue {
+    fn from(v: i64) -> Self {
+        Self::I64(v)
+    }
+}
+
+impl From<u32> for GraphValue {
+    fn from(v: u32) -> Self {
+        Self::U32(v)
+    }
+}
+
+impl From<u64> for GraphValue {
+    fn from(v: u64) -> Self {
+        Self::U64(v)
+    }
+}
+
+impl From<f64> for GraphValue {
+    fn from(v: f64) -> Self {
+        Self::Double(v)
+    }
+}
+
+impl From<Uuid> for GraphValue {
+    fn from(v: Uuid) -> Self {
+        Self::Guid(v)
+    }
+}
+
+impl From<Vec<GraphValue>> for GraphValue {
+    fn from(v: Vec<GraphValue>) -> Self {
+        Self::List(v)
+    }
+}
+
+/// An `<Obj>` node stored in a [`ClixmlGraph`] arena.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct GraphObject {
+    /// Named properties from `<MS>` / `<Props>` (plus the synthetic `"_value"`
+    /// entry for embedded `<LST>`, `<DCT>`, or scalar children such as enums).
+    pub properties: IndexMap<String, GraphValue>,
+    /// Type hierarchy from `<TN>` / `<TNRef>` (most-derived first), if any.
+    pub type_names: Vec<String>,
+    /// Optional `<ToString>` display representation.
+    pub to_string: Option<String>,
+}
+
+impl GraphObject {
+    /// Create an empty object node.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert or replace a property, returning `self` for builder chaining.
+    #[must_use]
+    pub fn with(mut self, name: impl Into<String>, value: impl Into<GraphValue>) -> Self {
+        self.properties.insert(name.into(), value.into());
+        self
+    }
+
+    /// Attach a type-name hierarchy (most-derived first).
+    #[must_use]
+    pub fn with_type_names<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.type_names = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Attach a `<ToString>` representation.
+    #[must_use]
+    pub fn with_to_string(mut self, text: impl Into<String>) -> Self {
+        self.to_string = Some(text.into());
+        self
+    }
+
+    /// Look up a property by name.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&GraphValue> {
+        self.properties.get(name)
+    }
+
+    /// Return the embedded list if this `<Obj>` wraps a `<LST>` / `<IE>` /
+    /// `<QUE>` / `<STK>` under `"_value"`.
+    #[must_use]
+    pub fn as_list(&self) -> Option<&[GraphValue]> {
+        self.properties.get("_value").and_then(GraphValue::as_list)
+    }
+
+    /// Return the embedded dictionary if this `<Obj>` wraps a `<DCT>` under
+    /// `"_value"`.
+    #[must_use]
+    pub fn as_dict(&self) -> Option<&[(GraphValue, GraphValue)]> {
+        self.properties.get("_value").and_then(GraphValue::as_dict)
+    }
+}
+
+/// Arena-backed CLIXML object graph preserving `<Ref>` shared identity and
+/// cycles.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ClixmlGraph {
+    roots: Vec<GraphValue>,
+    nodes: Vec<GraphObject>,
+}
+
+impl ClixmlGraph {
+    /// Create an empty CLIXML graph with no roots and no object nodes.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Allocate a [`GraphObject`] in the arena and return its [`NodeId`].
+    pub fn add_object(&mut self, obj: GraphObject) -> NodeId {
+        let id = NodeId(self.nodes.len());
+        self.nodes.push(obj);
+        id
+    }
+
+    /// Append a top-level root value (for example `GraphValue::Ref(id)` or a
+    /// scalar).
+    pub fn add_root(&mut self, value: impl Into<GraphValue>) {
+        self.roots.push(value.into());
+    }
+
+    /// Top-level values decoded from (or to be encoded into) the CLIXML
+    /// document.
+    #[must_use]
+    pub fn roots(&self) -> &[GraphValue] {
+        &self.roots
+    }
+
+    /// All [`GraphObject`] nodes allocated in the arena, indexed by
+    /// [`NodeId::index`].
+    #[must_use]
+    pub fn nodes(&self) -> &[GraphObject] {
+        &self.nodes
+    }
+
+    /// Look up a [`GraphObject`] by its [`NodeId`].
+    #[must_use]
+    pub fn get(&self, id: NodeId) -> Option<&GraphObject> {
+        self.nodes.get(id.0)
+    }
+
+    /// Mutably look up a [`GraphObject`] by its [`NodeId`] — useful for wiring
+    /// cyclic edges after allocating the participating nodes.
+    #[must_use]
+    pub fn get_mut(&mut self, id: NodeId) -> Option<&mut GraphObject> {
+        self.nodes.get_mut(id.0)
+    }
+
+    /// Number of object nodes stored in the arena.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// True when the graph has neither roots nor object nodes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty() && self.nodes.is_empty()
+    }
+
+    /// Serialize this graph to CLIXML, emitting `<Ref RefId="…"/>` for shared
+    /// and cyclic [`NodeId`] edges and `<TNRef RefId="…"/>` for repeated type
+    /// name hierarchies.
+    #[must_use]
+    pub fn to_clixml(&self) -> String {
+        to_clixml_graph(self)
+    }
+
+    /// Count how many [`GraphValue::Ref`] edges point to `target` across all
+    /// roots and object nodes.
+    #[must_use]
+    pub fn ref_count(&self, target: NodeId) -> usize {
+        let mut count = 0usize;
+        let mut stack: Vec<&GraphValue> = self.roots.iter().collect();
+        for node in &self.nodes {
+            stack.extend(node.properties.values());
+        }
+        while let Some(val) = stack.pop() {
+            match val {
+                GraphValue::Ref(id) if *id == target => {
+                    count = count.saturating_add(1);
+                }
+                GraphValue::List(items) => stack.extend(items.iter()),
+                GraphValue::Dict(entries) => {
+                    for (k, v) in entries {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        count
+    }
+
+    /// True if any [`NodeId`] is referenced by two or more [`GraphValue::Ref`]
+    /// edges across the graph (including DAG diamonds and cycles).
+    #[must_use]
+    pub fn has_shared_refs(&self) -> bool {
+        let mut counts = vec![0usize; self.nodes.len()];
+        let mut stack: Vec<&GraphValue> = self.roots.iter().collect();
+        for node in &self.nodes {
+            stack.extend(node.properties.values());
+        }
+        while let Some(val) = stack.pop() {
+            match val {
+                GraphValue::Ref(id) => {
+                    if let Some(slot) = counts.get_mut(id.0) {
+                        *slot = slot.saturating_add(1);
+                        if *slot >= 2 {
+                            return true;
+                        }
+                    }
+                }
+                GraphValue::List(items) => stack.extend(items.iter()),
+                GraphValue::Dict(entries) => {
+                    for (k, v) in entries {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// True if the graph contains any directed cycle (`A -> … -> A`).
+    ///
+    /// Iterative 3-color DFS — immune to stack overflow on arbitrarily deep
+    /// graphs.
+    #[must_use]
+    pub fn has_cycles(&self) -> bool {
+        enum Step {
+            Enter(usize),
+            Exit(usize),
+        }
+        // 0 = unvisited (White), 1 = on current path (Gray), 2 = finished (Black).
+        let mut color = vec![0u8; self.nodes.len()];
+        let mut dfs: Vec<Step> = Vec::new();
+        for start in 0..self.nodes.len() {
+            if color.get(start).copied() != Some(0) {
+                continue;
+            }
+            dfs.push(Step::Enter(start));
+            while let Some(step) = dfs.pop() {
+                match step {
+                    Step::Enter(idx) => {
+                        let c = color.get(idx).copied().unwrap_or(2);
+                        if c == 1 {
+                            return true;
+                        }
+                        if c == 2 {
+                            continue;
+                        }
+                        if let Some(slot) = color.get_mut(idx) {
+                            *slot = 1;
+                        }
+                        dfs.push(Step::Exit(idx));
+                        if let Some(node) = self.nodes.get(idx) {
+                            let mut val_stack: Vec<&GraphValue> =
+                                node.properties.values().collect();
+                            while let Some(v) = val_stack.pop() {
+                                match v {
+                                    GraphValue::Ref(target) => match color.get(target.0).copied() {
+                                        Some(1) => return true,
+                                        Some(0) => dfs.push(Step::Enter(target.0)),
+                                        _ => {}
+                                    },
+                                    GraphValue::List(items) => val_stack.extend(items.iter()),
+                                    GraphValue::Dict(entries) => {
+                                        for (k, val) in entries {
+                                            val_stack.push(k);
+                                            val_stack.push(val);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    Step::Exit(idx) => {
+                        if let Some(slot) = color.get_mut(idx) {
+                            *slot = 2;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Build a [`ClixmlGraph`] from a single [`PsValue`] tree.
+    #[must_use]
+    pub fn from_ps_value(value: &PsValue) -> Self {
+        Self::from_ps_values(std::slice::from_ref(value))
+    }
+
+    /// Build a [`ClixmlGraph`] from one or more [`PsValue`] trees.
+    ///
+    /// Every [`PsValue::Object`] becomes a [`GraphObject`] node referenced via
+    /// [`GraphValue::Ref`]; callers can then wire shared or cyclic edges with
+    /// [`Self::get_mut`] and encode via [`to_clixml_graph`].
+    #[must_use]
+    pub fn from_ps_values(values: &[PsValue]) -> Self {
+        let mut graph = Self::new();
+        for value in values {
+            let root = lift_ps_value(&mut graph, value);
+            graph.roots.push(root);
+        }
+        graph
+    }
+
+    /// Materialize an acyclic [`ClixmlGraph`] into owned [`PsValue`] trees
+    /// under [`DEFAULT_MAX_DECODED_SIZE`] and [`MAX_NESTING_DEPTH`].
+    ///
+    /// Returns [`PsrpError::Clixml`] if the graph contains a cycle reachable
+    /// from its roots, nests deeper than [`MAX_NESTING_DEPTH`], or expands
+    /// beyond [`DEFAULT_MAX_DECODED_SIZE`].
+    pub fn to_ps_values(&self) -> Result<Vec<PsValue>> {
+        self.to_ps_values_with_limit(DEFAULT_MAX_DECODED_SIZE)
+    }
+
+    /// Like [`Self::to_ps_values`], enforcing an explicit byte budget
+    /// `max_decoded_bytes` against exponential DAG expansion.
+    pub fn to_ps_values_with_limit(&self, max_decoded_bytes: usize) -> Result<Vec<PsValue>> {
+        let mut budget = MaterializeBudget {
+            used: 0,
+            limit: weight_of_len(max_decoded_bytes),
+        };
+        let mut visiting = HashSet::new();
+        let mut out = Vec::with_capacity(self.roots.len());
+        for root in &self.roots {
+            out.push(self.materialize_value(root, 0, &mut visiting, &mut budget)?);
+        }
+        Ok(out)
+    }
+
+    fn materialize_value(
+        &self,
+        val: &GraphValue,
+        depth: u32,
+        visiting: &mut HashSet<NodeId>,
+        budget: &mut MaterializeBudget,
+    ) -> Result<PsValue> {
+        let out = match val {
+            GraphValue::Null => PsValue::Null,
+            GraphValue::Bool(v) => PsValue::Bool(*v),
+            GraphValue::I8(v) => PsValue::I8(*v),
+            GraphValue::U8(v) => PsValue::U8(*v),
+            GraphValue::I16(v) => PsValue::I16(*v),
+            GraphValue::U16(v) => PsValue::U16(*v),
+            GraphValue::I32(v) => PsValue::I32(*v),
+            GraphValue::U32(v) => PsValue::U32(*v),
+            GraphValue::I64(v) => PsValue::I64(*v),
+            GraphValue::U64(v) => PsValue::U64(*v),
+            GraphValue::F32(v) => PsValue::F32(*v),
+            GraphValue::Double(v) => PsValue::Double(*v),
+            GraphValue::Decimal(s) => PsValue::Decimal(s.clone()),
+            GraphValue::Char(c) => PsValue::Char(*c),
+            GraphValue::String(s) => PsValue::String(s.clone()),
+            GraphValue::Bytes(b) => PsValue::Bytes(b.clone()),
+            GraphValue::DateTime(s) => PsValue::DateTime(s.clone()),
+            GraphValue::Duration(s) => PsValue::Duration(s.clone()),
+            GraphValue::Guid(g) => PsValue::Guid(*g),
+            GraphValue::Version(s) => PsValue::Version(s.clone()),
+            GraphValue::Uri(s) => PsValue::Uri(s.clone()),
+            GraphValue::Xml(s) => PsValue::Xml(s.clone()),
+            GraphValue::ScriptBlock(s) => PsValue::ScriptBlock(s.clone()),
+            GraphValue::SecureString(s) => PsValue::SecureString(s.clone()),
+            GraphValue::List(items) => {
+                if depth >= MAX_NESTING_DEPTH {
+                    return Err(nesting_depth_error());
+                }
+                budget.charge(ps_node_size())?;
+                let next_depth = depth.saturating_add(1);
+                let mut vec = Vec::with_capacity(items.len());
+                for item in items {
+                    vec.push(self.materialize_value(item, next_depth, visiting, budget)?);
+                }
+                return Ok(PsValue::List(vec));
+            }
+            GraphValue::Dict(entries) => {
+                if depth >= MAX_NESTING_DEPTH {
+                    return Err(nesting_depth_error());
+                }
+                budget.charge(ps_node_size())?;
+                let next_depth = depth.saturating_add(1);
+                let mut vec = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    let mk = self.materialize_value(k, next_depth, visiting, budget)?;
+                    let mv = self.materialize_value(v, next_depth, visiting, budget)?;
+                    vec.push((mk, mv));
+                }
+                return Ok(PsValue::Dict(vec));
+            }
+            GraphValue::Ref(id) => {
+                let Some(node) = self.get(*id) else {
+                    budget.charge(ps_node_size())?;
+                    return Ok(PsValue::Null);
+                };
+                if depth >= MAX_NESTING_DEPTH {
+                    return Err(nesting_depth_error());
+                }
+                if !visiting.insert(*id) {
+                    return Err(PsrpError::clixml(format!(
+                        "CLIXML graph contains a cycle at node {}",
+                        id.index()
+                    )));
+                }
+                let res = self.materialize_object(node, depth, visiting, budget);
+                visiting.remove(id);
+                return res;
+            }
+        };
+        budget.charge(ps_own_size(&out))?;
+        Ok(out)
+    }
+
+    fn materialize_object(
+        &self,
+        node: &GraphObject,
+        depth: u32,
+        visiting: &mut HashSet<NodeId>,
+        budget: &mut MaterializeBudget,
+    ) -> Result<PsValue> {
+        let to_string_len = node.to_string.as_ref().map_or(0, String::len);
+        budget.charge(
+            ps_node_size()
+                .saturating_add(weight_of_len(to_string_len))
+                .saturating_add(type_names_size(&node.type_names)),
+        )?;
+        let next_depth = depth.saturating_add(1);
+        let mut obj = PsObject {
+            properties: IndexMap::with_capacity(node.properties.len()),
+            type_names: node.type_names.clone(),
+            to_string: node.to_string.clone(),
+        };
+        for (k, v) in &node.properties {
+            budget.charge(entry_size(k))?;
+            let mv = self.materialize_value(v, next_depth, visiting, budget)?;
+            obj.properties.insert(k.clone(), mv);
+        }
+        Ok(PsValue::Object(obj))
+    }
+}
+
+struct MaterializeBudget {
+    used: u64,
+    limit: u64,
+}
+
+impl MaterializeBudget {
+    fn charge(&mut self, bytes: u64) -> Result<()> {
+        let next = self.used.saturating_add(bytes);
+        if next > self.limit {
+            return Err(PsrpError::clixml(format!(
+                "CLIXML graph materialization exceeds the {}-byte limit",
+                self.limit
+            )));
+        }
+        self.used = next;
+        Ok(())
+    }
+}
+
+/// Iteratively lift a [`PsValue`] tree into `graph`.
+fn lift_ps_value(graph: &mut ClixmlGraph, root: &PsValue) -> GraphValue {
+    enum LiftFrame<'a> {
+        Visit(&'a PsValue),
+        FinishList {
+            len: usize,
+        },
+        FinishDict {
+            len: usize,
+        },
+        FinishObject {
+            node_id: NodeId,
+            keys: Vec<String>,
+            type_names: Vec<String>,
+            to_string: Option<String>,
+        },
+    }
+
+    let mut work: Vec<LiftFrame<'_>> = vec![LiftFrame::Visit(root)];
+    let mut results: Vec<GraphValue> = Vec::new();
+
+    while let Some(frame) = work.pop() {
+        match frame {
+            LiftFrame::Visit(val) => match val {
+                PsValue::Null => results.push(GraphValue::Null),
+                PsValue::Bool(v) => results.push(GraphValue::Bool(*v)),
+                PsValue::I8(v) => results.push(GraphValue::I8(*v)),
+                PsValue::U8(v) => results.push(GraphValue::U8(*v)),
+                PsValue::I16(v) => results.push(GraphValue::I16(*v)),
+                PsValue::U16(v) => results.push(GraphValue::U16(*v)),
+                PsValue::I32(v) => results.push(GraphValue::I32(*v)),
+                PsValue::U32(v) => results.push(GraphValue::U32(*v)),
+                PsValue::I64(v) => results.push(GraphValue::I64(*v)),
+                PsValue::U64(v) => results.push(GraphValue::U64(*v)),
+                PsValue::F32(v) => results.push(GraphValue::F32(*v)),
+                PsValue::Double(v) => results.push(GraphValue::Double(*v)),
+                PsValue::Decimal(s) => results.push(GraphValue::Decimal(s.clone())),
+                PsValue::Char(c) => results.push(GraphValue::Char(*c)),
+                PsValue::String(s) => results.push(GraphValue::String(s.clone())),
+                PsValue::Bytes(b) => results.push(GraphValue::Bytes(b.clone())),
+                PsValue::DateTime(s) => results.push(GraphValue::DateTime(s.clone())),
+                PsValue::Duration(s) => results.push(GraphValue::Duration(s.clone())),
+                PsValue::Guid(g) => results.push(GraphValue::Guid(*g)),
+                PsValue::Version(s) => results.push(GraphValue::Version(s.clone())),
+                PsValue::Uri(s) => results.push(GraphValue::Uri(s.clone())),
+                PsValue::Xml(s) => results.push(GraphValue::Xml(s.clone())),
+                PsValue::ScriptBlock(s) => results.push(GraphValue::ScriptBlock(s.clone())),
+                PsValue::SecureString(s) => results.push(GraphValue::SecureString(s.clone())),
+                PsValue::List(items) => {
+                    work.push(LiftFrame::FinishList { len: items.len() });
+                    for item in items.iter().rev() {
+                        work.push(LiftFrame::Visit(item));
+                    }
+                }
+                PsValue::Dict(entries) => {
+                    work.push(LiftFrame::FinishDict { len: entries.len() });
+                    for (k, v) in entries.iter().rev() {
+                        work.push(LiftFrame::Visit(v));
+                        work.push(LiftFrame::Visit(k));
+                    }
+                }
+                PsValue::Object(obj) => {
+                    let node_id = graph.add_object(GraphObject::new());
+                    let keys: Vec<String> = obj.properties.keys().cloned().collect();
+                    work.push(LiftFrame::FinishObject {
+                        node_id,
+                        keys,
+                        type_names: obj.type_names.clone(),
+                        to_string: obj.to_string.clone(),
+                    });
+                    for v in obj.properties.values().rev() {
+                        work.push(LiftFrame::Visit(v));
+                    }
+                }
+            },
+            LiftFrame::FinishList { len } => {
+                let start = results.len().saturating_sub(len);
+                let items: Vec<GraphValue> = results.drain(start..).collect();
+                results.push(GraphValue::List(items));
+            }
+            LiftFrame::FinishDict { len } => {
+                let total = len.saturating_mul(2);
+                let start = results.len().saturating_sub(total);
+                let mut entries = Vec::with_capacity(len);
+                {
+                    let mut flat = results.drain(start..);
+                    while let (Some(k), Some(v)) = (flat.next(), flat.next()) {
+                        entries.push((k, v));
+                    }
+                }
+                results.push(GraphValue::Dict(entries));
+            }
+            LiftFrame::FinishObject {
+                node_id,
+                keys,
+                type_names,
+                to_string,
+            } => {
+                let start = results.len().saturating_sub(keys.len());
+                let vals: Vec<GraphValue> = results.drain(start..).collect();
+                let mut properties = IndexMap::with_capacity(keys.len());
+                for (k, v) in keys.into_iter().zip(vals) {
+                    properties.insert(k, v);
+                }
+                if let Some(slot) = graph.nodes.get_mut(node_id.0) {
+                    *slot = GraphObject {
+                        properties,
+                        type_names,
+                        to_string,
+                    };
+                }
+                results.push(GraphValue::Ref(node_id));
+            }
+        }
+    }
+
+    results.pop().unwrap_or(GraphValue::Null)
+}
+
+// ============================================================================
+// Graph Decoder
+// ============================================================================
+
+/// Parse a CLIXML document into a [`ClixmlGraph`], preserving `<Ref RefId="…"/>`
+/// shared object identity and cycles under [`DEFAULT_MAX_DECODED_SIZE`] and
+/// [`MAX_NESTING_DEPTH`].
+pub fn parse_clixml_graph(xml: &str) -> Result<ClixmlGraph> {
+    parse_clixml_graph_with_limit(xml, DEFAULT_MAX_DECODED_SIZE)
+}
+
+/// Like [`parse_clixml_graph`], with a caller-chosen decoded byte cap
+/// `max_decoded_bytes`.
+pub fn parse_clixml_graph_with_limit(xml: &str, max_decoded_bytes: usize) -> Result<ClixmlGraph> {
+    let cleaned = xml.trim_start_matches('\u{FEFF}').trim_start();
+    let mut reader = Reader::from_str(cleaned);
+    reader.config_mut().trim_text(false);
+
+    let mut state = GraphDecoderState {
+        names_budget: type_names_budget(cleaned.len()),
+        decoded_limit: weight_of_len(max_decoded_bytes),
+        ..GraphDecoderState::default()
+    };
+    let mut roots: Vec<GraphValue> = Vec::new();
+
+    loop {
+        match read_xml_event(&mut reader)? {
+            Event::Start(e) => {
+                if e.name().as_ref() == "Objs" {
+                    parse_graph_objs(&mut reader, &mut state, &mut roots)?;
+                } else if let Some(val) = parse_graph_element(&mut reader, &e, &mut state)? {
+                    roots.push(val);
+                }
+            }
+            Event::Empty(e) => {
+                if let Some(val) = parse_graph_empty(&e, &mut state)? {
+                    roots.push(val);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(ClixmlGraph {
+        roots,
+        nodes: state.nodes,
+    })
+}
+
+#[derive(Default)]
+struct GraphDecoderState {
+    nodes: Vec<GraphObject>,
+    /// `RefId -> NodeId` table populated as `<Obj RefId="…">` opens so self-
+    /// and mutual cycles resolve immediately.
+    refs: HashMap<String, NodeId>,
+    /// `<TN RefId="…">` type-name lists for `<TNRef>`.
+    type_names: HashMap<String, Vec<String>>,
+    names_expanded: u64,
+    names_budget: u64,
+    depth: u32,
+    decoded: u64,
+    decoded_limit: u64,
+}
+
+impl GraphDecoderState {
+    fn charge_size(&mut self, bytes: u64) -> Result<()> {
+        let next = self.decoded.saturating_add(bytes);
+        if next > self.decoded_limit {
+            return Err(PsrpError::clixml(format!(
+                "CLIXML graph decodes to more than the {}-byte limit",
+                self.decoded_limit
+            )));
+        }
+        self.decoded = next;
+        Ok(())
+    }
+
+    fn charge_names(&mut self, weight: u64) -> Result<()> {
+        let next = self.names_expanded.saturating_add(weight);
+        if next > self.names_budget {
+            return Err(PsrpError::clixml(format!(
+                "CLIXML <TNRef> expansion exceeds {}",
+                self.names_budget
+            )));
+        }
+        self.names_expanded = next;
+        Ok(())
+    }
+}
+
+fn graph_value_size() -> u64 {
+    weight_of_len(std::mem::size_of::<GraphValue>())
+}
+
+fn graph_object_size() -> u64 {
+    weight_of_len(std::mem::size_of::<GraphObject>())
+}
+
+fn graph_own_size(v: &GraphValue) -> u64 {
+    let payload = match v {
+        GraphValue::String(s)
+        | GraphValue::Decimal(s)
+        | GraphValue::DateTime(s)
+        | GraphValue::Duration(s)
+        | GraphValue::Version(s)
+        | GraphValue::Uri(s)
+        | GraphValue::Xml(s)
+        | GraphValue::ScriptBlock(s)
+        | GraphValue::SecureString(s) => s.len(),
+        GraphValue::Bytes(b) => b.len(),
+        _ => 0,
+    };
+    graph_value_size().saturating_add(weight_of_len(payload))
+}
+
+fn scalar_ps_to_graph(v: PsValue) -> GraphValue {
+    match v {
+        PsValue::Null => GraphValue::Null,
+        PsValue::Bool(v) => GraphValue::Bool(v),
+        PsValue::I8(v) => GraphValue::I8(v),
+        PsValue::U8(v) => GraphValue::U8(v),
+        PsValue::I16(v) => GraphValue::I16(v),
+        PsValue::U16(v) => GraphValue::U16(v),
+        PsValue::I32(v) => GraphValue::I32(v),
+        PsValue::U32(v) => GraphValue::U32(v),
+        PsValue::I64(v) => GraphValue::I64(v),
+        PsValue::U64(v) => GraphValue::U64(v),
+        PsValue::F32(v) => GraphValue::F32(v),
+        PsValue::Double(v) => GraphValue::Double(v),
+        PsValue::Decimal(s) => GraphValue::Decimal(s),
+        PsValue::Char(c) => GraphValue::Char(c),
+        PsValue::String(s) => GraphValue::String(s),
+        PsValue::Bytes(b) => GraphValue::Bytes(b),
+        PsValue::DateTime(s) => GraphValue::DateTime(s),
+        PsValue::Duration(s) => GraphValue::Duration(s),
+        PsValue::Guid(g) => GraphValue::Guid(g),
+        PsValue::Version(s) => GraphValue::Version(s),
+        PsValue::Uri(s) => GraphValue::Uri(s),
+        PsValue::Xml(s) => GraphValue::Xml(s),
+        PsValue::ScriptBlock(s) => GraphValue::ScriptBlock(s),
+        PsValue::SecureString(s) => GraphValue::SecureString(s),
+        PsValue::List(_) | PsValue::Dict(_) | PsValue::Object(_) => GraphValue::Null,
+    }
+}
+
+fn parse_graph_objs(
+    reader: &mut Reader<&[u8]>,
+    state: &mut GraphDecoderState,
+    out: &mut Vec<GraphValue>,
+) -> Result<()> {
+    if state.depth >= MAX_NESTING_DEPTH {
+        return Err(nesting_depth_error());
+    }
+    state.depth = state.depth.saturating_add(1);
+    let res = parse_graph_objs_inner(reader, state, out);
+    state.depth = state.depth.saturating_sub(1);
+    res
+}
+
+#[inline(never)]
+fn parse_graph_objs_inner(
+    reader: &mut Reader<&[u8]>,
+    state: &mut GraphDecoderState,
+    out: &mut Vec<GraphValue>,
+) -> Result<()> {
+    loop {
+        match read_xml_event(reader)? {
+            Event::Start(e) => {
+                if e.name().as_ref() == "Objs" {
+                    parse_graph_objs(reader, state, out)?;
+                } else if let Some(val) = parse_graph_element(reader, &e, state)? {
+                    out.push(val);
+                }
+            }
+            Event::Empty(e) => {
+                if let Some(val) = parse_graph_empty(&e, state)? {
+                    out.push(val);
+                }
+            }
+            Event::End(e) if e.name().as_ref() == "Objs" => break,
+            Event::Eof => return Err(eof_error("EOF inside <Objs>")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn resolve_graph_ref(e: &BytesStart, state: &mut GraphDecoderState) -> Result<GraphValue> {
+    state.charge_size(graph_value_size())?;
+    let Some(id) = ref_id_attr(e)? else {
+        return Ok(GraphValue::Null);
+    };
+    Ok(state
+        .refs
+        .get(&id)
+        .copied()
+        .map_or(GraphValue::Null, GraphValue::Ref))
+}
+
+#[inline(never)]
+fn reserve_graph_node(ref_id: Option<String>, state: &mut GraphDecoderState) -> Result<NodeId> {
+    state.charge_size(graph_object_size().saturating_add(graph_value_size()))?;
+    let node_id = NodeId(state.nodes.len());
+    state.nodes.push(GraphObject::new());
+    if let Some(rid) = ref_id {
+        state.charge_size(entry_size(&rid))?;
+        state.refs.insert(rid, node_id);
+    }
+    Ok(node_id)
+}
+
+#[inline(never)]
+fn parse_graph_empty_obj(
+    e: &BytesStart,
+    state: &mut GraphDecoderState,
+) -> Result<Option<GraphValue>> {
+    if state.depth >= MAX_NESTING_DEPTH {
+        return Err(nesting_depth_error());
+    }
+    let ref_id = ref_id_attr(e)?;
+    let node_id = reserve_graph_node(ref_id, state)?;
+    Ok(Some(GraphValue::Ref(node_id)))
+}
+
+#[inline(never)]
+fn parse_graph_empty(e: &BytesStart, state: &mut GraphDecoderState) -> Result<Option<GraphValue>> {
+    let val = match e.name().as_ref() {
+        "Nil" => GraphValue::Null,
+        "Ref" => return resolve_graph_ref(e, state).map(Some),
+        "Obj" => return parse_graph_empty_obj(e, state),
+        "S" => GraphValue::String(String::new()),
+        "SBK" | "SCT" => GraphValue::ScriptBlock(String::new()),
+        "BA" => GraphValue::Bytes(Vec::new()),
+        "SS" => GraphValue::SecureString(String::new()),
+        "XD" => GraphValue::Xml(String::new()),
+        "URI" => GraphValue::Uri(String::new()),
+        "Version" => GraphValue::Version(String::new()),
+        "DT" => GraphValue::DateTime(String::new()),
+        "TS" => GraphValue::Duration(String::new()),
+        _ => return Ok(None),
+    };
+    state.charge_size(graph_value_size())?;
+    Ok(Some(val))
+}
+
+fn graph_or_null(slot: Option<GraphValue>, state: &mut GraphDecoderState) -> Result<GraphValue> {
+    if let Some(v) = slot {
+        return Ok(v);
+    }
+    state.charge_size(graph_value_size())?;
+    Ok(GraphValue::Null)
+}
+
+#[inline(never)]
+fn insert_graph_property(
+    obj: &mut GraphObject,
+    name: String,
+    value: GraphValue,
+    state: &mut GraphDecoderState,
+) -> Result<()> {
+    state.charge_size(entry_size(&name))?;
+    obj.properties.insert(name, value);
+    Ok(())
+}
+
+#[inline(never)]
+fn apply_graph_type_names_ref(
+    obj: &mut GraphObject,
+    rid: Option<String>,
+    state: &mut GraphDecoderState,
+) -> Result<()> {
+    let Some(rid) = rid else {
+        return Ok(());
+    };
+    let Some((weight, size)) = state
+        .type_names
+        .get(&rid)
+        .map(|names| (type_names_weight(names), type_names_size(names)))
+    else {
+        return Ok(());
+    };
+    state.charge_names(weight)?;
+    state.charge_size(size)?;
+    if let Some(names) = state.type_names.get(&rid) {
+        obj.type_names.clone_from(names);
+    }
+    Ok(())
+}
+
+fn parse_graph_element(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+    state: &mut GraphDecoderState,
+) -> Result<Option<GraphValue>> {
+    if state.depth >= MAX_NESTING_DEPTH {
+        return Err(nesting_depth_error());
+    }
+    state.depth = state.depth.saturating_add(1);
+    let result = match e.name().as_ref() {
+        "Obj" => parse_graph_obj_element(reader, e, state),
+        "Ref" => parse_graph_ref_element(reader, e, state),
+        _ => parse_graph_scalar_element(reader, e, state),
+    };
+    state.depth = state.depth.saturating_sub(1);
+    result
+}
+
+fn parse_graph_obj_element(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+    state: &mut GraphDecoderState,
+) -> Result<Option<GraphValue>> {
+    let ref_id = ref_id_attr(e)?;
+    let node_id = reserve_graph_node(ref_id, state)?;
+    let obj = parse_graph_obj_body(reader, state)?;
+    if let Some(slot) = state.nodes.get_mut(node_id.0) {
+        *slot = obj;
+    }
+    Ok(Some(GraphValue::Ref(node_id)))
+}
+
+#[inline(never)]
+fn parse_graph_ref_element(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+    state: &mut GraphDecoderState,
+) -> Result<Option<GraphValue>> {
+    let val = resolve_graph_ref(e, state)?;
+    skip_to_end(reader)?;
+    Ok(Some(val))
+}
+
+#[inline(never)]
+fn parse_graph_scalar_element(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+    state: &mut GraphDecoderState,
+) -> Result<Option<GraphValue>> {
+    let Some(ps) = parse_scalar_element(reader, e)? else {
+        return Ok(None);
+    };
+    let gv = scalar_ps_to_graph(ps);
+    state.charge_size(graph_own_size(&gv))?;
+    Ok(Some(gv))
+}
+
+#[inline(never)]
+fn parse_graph_obj_tn(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+    obj: &mut GraphObject,
+    state: &mut GraphDecoderState,
+) -> Result<()> {
+    let rid = ref_id_attr(e)?;
+    let names = parse_type_names(reader)?;
+    let size = type_names_size(&names);
+    state.charge_size(size)?;
+    if let Some(rid) = rid {
+        state.charge_size(size.saturating_add(entry_size(&rid)))?;
+        state.type_names.insert(rid, names.clone());
+    }
+    obj.type_names = names;
+    Ok(())
+}
+
+#[inline(never)]
+fn parse_graph_obj_tn_ref(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+    obj: &mut GraphObject,
+    state: &mut GraphDecoderState,
+) -> Result<()> {
+    let rid = ref_id_attr(e)?;
+    skip_to_end(reader)?;
+    apply_graph_type_names_ref(obj, rid, state)
+}
+
+#[inline(never)]
+fn parse_graph_obj_to_string(
+    reader: &mut Reader<&[u8]>,
+    obj: &mut GraphObject,
+    state: &mut GraphDecoderState,
+) -> Result<()> {
+    let text = read_text(reader, "ToString")?;
+    state.charge_size(weight_of_len(text.len()))?;
+    obj.to_string = Some(text);
+    Ok(())
+}
+
+#[inline(never)]
+fn parse_graph_obj_empty(
+    e: &BytesStart,
+    obj: &mut GraphObject,
+    embedded: &mut Option<GraphValue>,
+    state: &mut GraphDecoderState,
+) -> Result<()> {
+    match e.name().as_ref() {
+        "TNRef" => {
+            let rid = ref_id_attr(e)?;
+            apply_graph_type_names_ref(obj, rid, state)?;
+        }
+        "ToString" => {
+            obj.to_string = Some(String::new());
+        }
+        "LST" | "IE" | "QUE" | "STK" => {
+            state.charge_size(graph_value_size())?;
+            *embedded = Some(GraphValue::List(Vec::new()));
+        }
+        "DCT" => {
+            state.charge_size(graph_value_size())?;
+            *embedded = Some(GraphValue::Dict(Vec::new()));
+        }
+        "Ref" => {
+            let val = resolve_graph_ref(e, state)?;
+            embedded.get_or_insert(val);
+        }
+        "Nil" => {}
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_graph_obj_body(
+    reader: &mut Reader<&[u8]>,
+    state: &mut GraphDecoderState,
+) -> Result<GraphObject> {
+    let mut obj = GraphObject::new();
+    let mut embedded: Option<GraphValue> = None;
+    loop {
+        match read_xml_event(reader)? {
+            Event::Start(e) => match e.name().as_ref() {
+                tag @ ("MS" | "Props") => parse_graph_member_set(reader, state, &mut obj, tag)?,
+                "TN" => parse_graph_obj_tn(reader, &e, &mut obj, state)?,
+                "TNRef" => parse_graph_obj_tn_ref(reader, &e, &mut obj, state)?,
+                "ToString" => parse_graph_obj_to_string(reader, &mut obj, state)?,
+                tag @ ("LST" | "IE" | "QUE" | "STK") => {
+                    let items = parse_graph_list(reader, state, tag)?;
+                    state.charge_size(graph_value_size())?;
+                    embedded = Some(GraphValue::List(items));
+                }
+                "DCT" => {
+                    let entries = parse_graph_dict(reader, state)?;
+                    state.charge_size(graph_value_size())?;
+                    embedded = Some(GraphValue::Dict(entries));
+                }
+                _ => {
+                    if let Some(val) = parse_graph_element(reader, &e, state)? {
+                        embedded.get_or_insert(val);
+                    }
+                }
+            },
+            Event::Empty(e) => parse_graph_obj_empty(&e, &mut obj, &mut embedded, state)?,
+            Event::End(e) if e.name().as_ref() == "Obj" => break,
+            Event::Eof => return Err(eof_error("unexpected EOF inside <Obj>")),
+            _ => {}
+        }
+    }
+    if let Some(val) = embedded
+        && !obj.properties.contains_key("_value")
+    {
+        insert_graph_property(&mut obj, "_value".into(), val, state)?;
+    }
+    Ok(obj)
+}
+
+#[inline(never)]
+fn parse_graph_member_set_empty(
+    e: &BytesStart,
+    state: &mut GraphDecoderState,
+    obj: &mut GraphObject,
+) -> Result<()> {
+    if e.name().as_ref() == "Nil" {
+        if let Some(name) = name_attr(e)? {
+            state.charge_size(graph_value_size())?;
+            insert_graph_property(obj, name, GraphValue::Null, state)?;
+        }
+    } else if let Some(val) = parse_graph_empty(e, state)? {
+        let name = name_attr(e)?.unwrap_or_default();
+        insert_graph_property(obj, name, val, state)?;
+    }
+    Ok(())
+}
+
+fn parse_graph_member_set(
+    reader: &mut Reader<&[u8]>,
+    state: &mut GraphDecoderState,
+    obj: &mut GraphObject,
+    closing_tag: &str,
+) -> Result<()> {
+    loop {
+        match read_xml_event(reader)? {
+            Event::Start(e) => {
+                let name = name_attr(&e)?.unwrap_or_default();
+                if let Some(val) = parse_graph_element(reader, &e, state)? {
+                    insert_graph_property(obj, name, val, state)?;
+                }
+            }
+            Event::Empty(e) => parse_graph_member_set_empty(&e, state, obj)?,
+            Event::End(e) if e.name().as_ref() == closing_tag => break,
+            Event::Eof => return Err(eof_error("EOF inside member set")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_graph_list(
+    reader: &mut Reader<&[u8]>,
+    state: &mut GraphDecoderState,
+    closing_tag: &str,
+) -> Result<Vec<GraphValue>> {
+    let mut items = Vec::new();
+    loop {
+        match read_xml_event(reader)? {
+            Event::Start(e) => {
+                if let Some(val) = parse_graph_element(reader, &e, state)? {
+                    items.push(val);
+                }
+            }
+            Event::Empty(e) => {
+                if let Some(val) = parse_graph_empty(&e, state)? {
+                    items.push(val);
+                }
+            }
+            Event::End(e) if e.name().as_ref() == closing_tag => break,
+            Event::Eof => return Err(eof_error("EOF inside list")),
+            _ => {}
+        }
+    }
+    Ok(items)
+}
+
+fn parse_graph_dict(
+    reader: &mut Reader<&[u8]>,
+    state: &mut GraphDecoderState,
+) -> Result<Vec<(GraphValue, GraphValue)>> {
+    let mut entries = Vec::new();
+    loop {
+        match read_xml_event(reader)? {
+            Event::Start(e) if e.name().as_ref() == "En" => {
+                let entry = parse_graph_dict_entry(reader, state)?;
+                entries.push(entry);
+            }
+            Event::End(e) if e.name().as_ref() == "DCT" => break,
+            Event::Eof => return Err(eof_error("EOF inside <DCT>")),
+            _ => {}
+        }
+    }
+    Ok(entries)
+}
+
+#[inline(never)]
+fn parse_graph_dict_entry_empty(
+    e: &BytesStart,
+    state: &mut GraphDecoderState,
+    key: &mut Option<GraphValue>,
+    val: &mut Option<GraphValue>,
+) -> Result<()> {
+    if let Some(v) = parse_graph_empty(e, state)? {
+        match name_attr(e)?.unwrap_or_default().as_str() {
+            "Key" => *key = Some(v),
+            "Value" => *val = Some(v),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_graph_dict_entry(
+    reader: &mut Reader<&[u8]>,
+    state: &mut GraphDecoderState,
+) -> Result<(GraphValue, GraphValue)> {
+    let mut key = None;
+    let mut val = None;
+    loop {
+        match read_xml_event(reader)? {
+            Event::Start(e) => {
+                let name = name_attr(&e)?.unwrap_or_default();
+                if let Some(v) = parse_graph_element(reader, &e, state)? {
+                    match name.as_str() {
+                        "Key" => key = Some(v),
+                        "Value" => val = Some(v),
+                        _ => {}
+                    }
+                }
+            }
+            Event::Empty(e) => parse_graph_dict_entry_empty(&e, state, &mut key, &mut val)?,
+            Event::End(e) if e.name().as_ref() == "En" => break,
+            Event::Eof => return Err(eof_error("EOF inside <En>")),
+            _ => {}
+        }
+    }
+    Ok((graph_or_null(key, state)?, graph_or_null(val, state)?))
+}
+
+// ============================================================================
+// Iterative Cycle-Safe Graph Encoder
+// ============================================================================
+
+/// Serialize a [`ClixmlGraph`] into CLIXML (no `<Objs>` wrapper), emitting
+/// `<Ref RefId="…"/>` for shared and cyclic [`NodeId`] edges and
+/// `<TNRef RefId="…"/>` for repeated `<TN>` hierarchies.
+///
+/// Uses an explicit heap work stack (no recursion), so arbitrarily deep or
+/// cyclic graphs never overflow the call stack.
+#[must_use]
+pub fn to_clixml_graph(graph: &ClixmlGraph) -> String {
+    enum EncodeTask<'a> {
+        Value {
+            value: &'a GraphValue,
+            name: Option<&'a str>,
+        },
+        Literal(&'static str),
+    }
+
+    let obj_alloc = RefIdAllocator::new();
+    let tn_alloc = RefIdAllocator::new();
+    let mut emitted_nodes: HashMap<NodeId, u32> = HashMap::new();
+    let mut emitted_tns: HashMap<&[String], u32> = HashMap::new();
+    let mut out = String::new();
+
+    let mut stack: Vec<EncodeTask<'_>> = graph
+        .roots
+        .iter()
+        .rev()
+        .map(|value| EncodeTask::Value { value, name: None })
+        .collect();
+
+    while let Some(task) = stack.pop() {
+        match task {
+            EncodeTask::Literal(lit) => out.push_str(lit),
+            EncodeTask::Value { value, name } => match value {
+                GraphValue::Null => write_simple(&mut out, "Nil", "", name, true),
+                GraphValue::Bool(b) => {
+                    write_simple(
+                        &mut out,
+                        "B",
+                        if *b { "true" } else { "false" },
+                        name,
+                        false,
+                    );
+                }
+                GraphValue::I8(v) => write_simple(&mut out, "SB", &v.to_string(), name, false),
+                GraphValue::U8(v) => write_simple(&mut out, "By", &v.to_string(), name, false),
+                GraphValue::I16(v) => write_simple(&mut out, "I16", &v.to_string(), name, false),
+                GraphValue::U16(v) => write_simple(&mut out, "U16", &v.to_string(), name, false),
+                GraphValue::I32(v) => write_simple(&mut out, "I32", &v.to_string(), name, false),
+                GraphValue::U32(v) => write_simple(&mut out, "U32", &v.to_string(), name, false),
+                GraphValue::I64(v) => write_simple(&mut out, "I64", &v.to_string(), name, false),
+                GraphValue::U64(v) => write_simple(&mut out, "U64", &v.to_string(), name, false),
+                GraphValue::F32(v) => {
+                    write_simple(&mut out, "Sg", &format_float(f64::from(*v)), name, false);
+                }
+                GraphValue::Double(v) => {
+                    write_simple(&mut out, "Db", &format_float(*v), name, false);
+                }
+                GraphValue::Decimal(s) => write_simple(&mut out, "D", &escape(s), name, false),
+                GraphValue::Char(c) => {
+                    let unit = u16::try_from(u32::from(*c)).unwrap_or(0xFFFD);
+                    write_simple(&mut out, "C", &unit.to_string(), name, false);
+                }
+                GraphValue::String(s) => write_simple(&mut out, "S", &escape(s), name, false),
+                GraphValue::Bytes(b) => {
+                    write_simple(&mut out, "BA", &base64_encode(b), name, false);
+                }
+                GraphValue::DateTime(s) => write_simple(&mut out, "DT", &escape(s), name, false),
+                GraphValue::Duration(s) => write_simple(&mut out, "TS", &escape(s), name, false),
+                GraphValue::Guid(g) => {
+                    write_simple(&mut out, "G", &g.hyphenated().to_string(), name, false);
+                }
+                GraphValue::Version(s) => {
+                    write_simple(&mut out, "Version", &escape(s), name, false);
+                }
+                GraphValue::Uri(s) => write_simple(&mut out, "URI", &escape(s), name, false),
+                GraphValue::Xml(s) => write_simple(&mut out, "XD", &escape(s), name, false),
+                GraphValue::ScriptBlock(s) => {
+                    write_simple(&mut out, "SBK", &escape(s), name, false);
+                }
+                GraphValue::SecureString(s) => {
+                    write_simple(&mut out, "SS", &escape(s), name, false);
+                }
+                GraphValue::List(items) => {
+                    write_open_obj(&mut out, name, obj_alloc.next());
+                    out.push_str("<LST>");
+                    stack.push(EncodeTask::Literal("</LST></Obj>"));
+                    for item in items.iter().rev() {
+                        stack.push(EncodeTask::Value {
+                            value: item,
+                            name: None,
+                        });
+                    }
+                }
+                GraphValue::Dict(entries) => {
+                    write_open_obj(&mut out, name, obj_alloc.next());
+                    out.push_str("<DCT>");
+                    stack.push(EncodeTask::Literal("</DCT></Obj>"));
+                    for (k, v) in entries.iter().rev() {
+                        stack.push(EncodeTask::Literal("</En>"));
+                        stack.push(EncodeTask::Value {
+                            value: v,
+                            name: Some("Value"),
+                        });
+                        stack.push(EncodeTask::Value {
+                            value: k,
+                            name: Some("Key"),
+                        });
+                        stack.push(EncodeTask::Literal("<En>"));
+                    }
+                }
+                GraphValue::Ref(node_id) => {
+                    if let Some(&wire_id) = emitted_nodes.get(node_id) {
+                        write_ref_tag(&mut out, name, wire_id);
+                    } else if let Some(obj) = graph.get(*node_id) {
+                        let wire_id = obj_alloc.next();
+                        emitted_nodes.insert(*node_id, wire_id);
+                        write_open_obj(&mut out, name, wire_id);
+                        if !obj.type_names.is_empty() {
+                            if let Some(&tn_id) = emitted_tns.get(obj.type_names.as_slice()) {
+                                let _ = write!(out, "<TNRef RefId=\"{tn_id}\"/>");
+                            } else {
+                                let tn_id = tn_alloc.next();
+                                emitted_tns.insert(obj.type_names.as_slice(), tn_id);
+                                let _ = write!(out, "<TN RefId=\"{tn_id}\">");
+                                for tn in &obj.type_names {
+                                    out.push_str("<T>");
+                                    out.push_str(&escape(tn));
+                                    out.push_str("</T>");
+                                }
+                                out.push_str("</TN>");
+                            }
+                        }
+                        if let Some(ts) = &obj.to_string {
+                            out.push_str("<ToString>");
+                            out.push_str(&escape(ts));
+                            out.push_str("</ToString>");
+                        }
+
+                        // Push children in reverse emission order onto LIFO stack.
+                        stack.push(EncodeTask::Literal("</Obj>"));
+                        let other_props: Vec<(&str, &GraphValue)> = obj
+                            .properties
+                            .iter()
+                            .filter(|(k, _)| k.as_str() != "_value")
+                            .map(|(k, v)| (k.as_str(), v))
+                            .collect();
+                        if !other_props.is_empty() {
+                            stack.push(EncodeTask::Literal("</MS>"));
+                            for (k, v) in other_props.into_iter().rev() {
+                                stack.push(EncodeTask::Value {
+                                    value: v,
+                                    name: Some(k),
+                                });
+                            }
+                            stack.push(EncodeTask::Literal("<MS>"));
+                        }
+                        if let Some(embedded) = obj.properties.get("_value") {
+                            match embedded {
+                                GraphValue::List(items) => {
+                                    stack.push(EncodeTask::Literal("</LST>"));
+                                    for item in items.iter().rev() {
+                                        stack.push(EncodeTask::Value {
+                                            value: item,
+                                            name: None,
+                                        });
+                                    }
+                                    stack.push(EncodeTask::Literal("<LST>"));
+                                }
+                                GraphValue::Dict(entries) => {
+                                    stack.push(EncodeTask::Literal("</DCT>"));
+                                    for (k, v) in entries.iter().rev() {
+                                        stack.push(EncodeTask::Literal("</En>"));
+                                        stack.push(EncodeTask::Value {
+                                            value: v,
+                                            name: Some("Value"),
+                                        });
+                                        stack.push(EncodeTask::Value {
+                                            value: k,
+                                            name: Some("Key"),
+                                        });
+                                        stack.push(EncodeTask::Literal("<En>"));
+                                    }
+                                    stack.push(EncodeTask::Literal("<DCT>"));
+                                }
+                                other => {
+                                    stack.push(EncodeTask::Value {
+                                        value: other,
+                                        name: None,
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        // Dangling NodeId (for example from hand-edited serde input).
+                        write_simple(&mut out, "Nil", "", name, true);
+                    }
+                }
+            },
+        }
+    }
+
+    out
+}
+
+fn write_open_obj(out: &mut String, name: Option<&str>, id: u32) {
+    match name {
+        Some(n) => {
+            out.push_str("<Obj N=\"");
+            out.push_str(&escape_attr(n));
+            let _ = write!(out, "\" RefId=\"{id}\">");
+        }
+        None => {
+            let _ = write!(out, "<Obj RefId=\"{id}\">");
+        }
+    }
+}
+
+fn write_ref_tag(out: &mut String, name: Option<&str>, id: u32) {
+    match name {
+        Some(n) => {
+            out.push_str("<Ref N=\"");
+            out.push_str(&escape_attr(n));
+            let _ = write!(out, "\" RefId=\"{id}\"/>");
+        }
+        None => {
+            let _ = write!(out, "<Ref RefId=\"{id}\"/>");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clixml::decode::parse_clixml;
+
+    #[test]
+    fn shared_dag_diamond_preserves_identity_and_roundtrips_to_fixed_point() {
+        let xml = concat!(
+            r#"<Obj RefId="0"><LST>"#,
+            r#"<Obj RefId="1"><MS><S N="Name">shared</S><I32 N="Id">7</I32></MS></Obj>"#,
+            r#"<Ref RefId="1"/>"#,
+            r#"</LST></Obj>"#,
+        );
+        let graph = parse_clixml_graph(xml).unwrap();
+        assert_eq!(graph.roots().len(), 1);
+        assert_eq!(graph.node_count(), 2);
+        assert!(!graph.has_cycles());
+        assert!(graph.has_shared_refs());
+
+        let root_id = graph.roots()[0].as_ref().unwrap();
+        let list = graph.get(root_id).unwrap().as_list().unwrap();
+        assert_eq!(list.len(), 2);
+        let first = list[0].as_ref().unwrap();
+        let second = list[1].as_ref().unwrap();
+        assert_eq!(first, second, "both list entries must share one NodeId");
+        assert_eq!(graph.ref_count(first), 2);
+        assert_eq!(
+            graph
+                .get(first)
+                .unwrap()
+                .get("Name")
+                .and_then(GraphValue::as_str),
+            Some("shared")
+        );
+
+        // Re-encoding MUST emit `<Ref RefId="1"/>` and reach a fixed point!
+        let encoded = to_clixml_graph(&graph);
+        assert!(encoded.contains(r#"<Ref RefId="1"/>"#), "{encoded}");
+        let again = parse_clixml_graph(&encoded).unwrap();
+        assert_eq!(again, graph);
+        assert_eq!(to_clixml_graph(&again), encoded);
+
+        // Plain `parse_clixml` also decodes our emitted `<Ref>` identically.
+        let flat = parse_clixml(&encoded).unwrap();
+        let materialized = graph.to_ps_values().unwrap();
+        assert_eq!(flat, materialized);
+    }
+
+    #[test]
+    fn self_cycle_and_mutual_cycle_roundtrip_without_stack_overflow() {
+        // Direct self-cycle: node 0 references itself via "Self".
+        let self_xml =
+            r#"<Obj RefId="0"><MS><S N="Name">loop</S><Ref N="Self" RefId="0"/></MS></Obj>"#;
+        let g = parse_clixml_graph(self_xml).unwrap();
+        assert!(g.has_cycles());
+        assert!(g.has_shared_refs());
+        let id0 = g.roots()[0].as_ref().unwrap();
+        assert_eq!(
+            g.get(id0).unwrap().get("Self").and_then(GraphValue::as_ref),
+            Some(id0)
+        );
+        assert_eq!(g.ref_count(id0), 2);
+
+        let reencoded = g.to_clixml();
+        assert!(
+            reencoded.contains(r#"<Ref N="Self" RefId="0"/>"#),
+            "{reencoded}"
+        );
+        assert_eq!(parse_clixml_graph(&reencoded).unwrap(), g);
+
+        // Materializing a cyclic graph into PsValue fails cleanly with Clixml error.
+        let err = g.to_ps_values().unwrap_err();
+        assert!(matches!(err, PsrpError::Clixml(_)), "{err:?}");
+        assert!(err.to_string().contains("cycle"), "{err}");
+
+        // Mutual cycle constructed programmatically: A -> B -> A.
+        let mut mutual = ClixmlGraph::new();
+        let a = mutual.add_object(GraphObject::new().with("Name", "A"));
+        let b = mutual.add_object(GraphObject::new().with("Name", "B").with("Parent", a));
+        mutual
+            .get_mut(a)
+            .unwrap()
+            .properties
+            .insert("Child".into(), GraphValue::Ref(b));
+        mutual.add_root(a);
+
+        assert!(mutual.has_cycles());
+        let wire = to_clixml_graph(&mutual);
+        assert!(wire.contains(r#"<Ref N="Parent" RefId="0"/>"#), "{wire}");
+        let parsed = parse_clixml_graph(&wire).unwrap();
+        assert!(parsed.has_cycles());
+        assert_eq!(parsed, mutual);
+    }
+
+    #[test]
+    fn exponential_diamond_decodes_linearly_in_graph_and_caps_materialization() {
+        // 25-level diamond: 2^25 = 33M materialized objects, but ONLY 26 nodes
+        // and 50 edges in ClixmlGraph!
+        let mut xml = String::from(r#"<Obj RefId="0"><MS><S N="Leaf">x</S></MS></Obj>"#);
+        for i in 1..=25u32 {
+            let prev = i - 1;
+            let _ = write!(
+                xml,
+                r#"<Obj RefId="{i}"><MS><Ref N="L" RefId="{prev}"/><Ref N="R" RefId="{prev}"/></MS></Obj>"#
+            );
+        }
+        let g = parse_clixml_graph_with_limit(&xml, 64 * 1024).unwrap();
+        assert_eq!(g.node_count(), 26);
+        assert!(!g.has_cycles());
+        assert!(g.has_shared_refs());
+
+        // Encoding is linear and preserves every <Ref>.
+        let encoded = to_clixml_graph(&g);
+        assert!(encoded.len() < 4096, "encoded len = {}", encoded.len());
+
+        // Materializing into owned PsValue trees trips the byte budget cleanly
+        // instead of allocating 2^25 copies!
+        let err = g.to_ps_values_with_limit(64 * 1024).unwrap_err();
+        assert!(matches!(err, PsrpError::Clixml(_)), "{err:?}");
+    }
+
+    #[test]
+    fn repeated_type_names_deduplicate_via_tnref_and_enforce_tnref_budget() {
+        let mut g = ClixmlGraph::new();
+        let tn = ["Custom.Widget", "System.Object"];
+        let n1 = g.add_object(
+            GraphObject::new()
+                .with_type_names(tn)
+                .with_to_string("w1")
+                .with("Id", 1i32),
+        );
+        let n2 = g.add_object(
+            GraphObject::new()
+                .with_type_names(tn)
+                .with_to_string("w2")
+                .with("Id", 2i32),
+        );
+        g.add_root(n1);
+        g.add_root(n2);
+
+        let xml = to_clixml_graph(&g);
+        assert!(xml.contains(r#"<TN RefId="0">"#), "{xml}");
+        assert!(xml.contains(r#"<TNRef RefId="0"/>"#), "{xml}");
+
+        let roundtripped = parse_clixml_graph(&xml).unwrap();
+        assert_eq!(roundtripped, g);
+
+        // Hostile TNRef amplification must fail under the decoded byte limit.
+        let mut hostile = String::from(r#"<Obj RefId="0"><TN RefId="0">"#);
+        for _ in 0..500 {
+            hostile.push_str("<T>VeryLongTypeName.Segment.Padding.0123456789</T>");
+        }
+        hostile.push_str("</TN></Obj>");
+        for i in 1..=200 {
+            let _ = write!(hostile, r#"<Obj RefId="{i}"><TNRef RefId="0"/></Obj>"#);
+        }
+        let err = parse_clixml_graph_with_limit(&hostile, 64 * 1024).unwrap_err();
+        assert!(matches!(err, PsrpError::Clixml(_)), "{err:?}");
+    }
+
+    #[test]
+    fn deep_chain_of_500_nodes_encodes_and_checks_cycles_without_stack_overflow() {
+        let mut g = ClixmlGraph::new();
+        let mut prev = g.add_object(GraphObject::new().with("End", true));
+        for i in 0..500i32 {
+            prev = g.add_object(GraphObject::new().with("Step", i).with("Next", prev));
+        }
+        g.add_root(prev);
+        assert!(!g.has_cycles());
+        assert!(!g.has_shared_refs());
+        let xml = to_clixml_graph(&g);
+        assert_ne!(xml, "");
+
+        // `to_ps_values` enforces MAX_NESTING_DEPTH cleanly without overflowing stack.
+        let err = g.to_ps_values().unwrap_err();
+        assert!(matches!(err, PsrpError::Clixml(_)), "{err:?}");
+    }
+
+    #[test]
+    fn all_primitives_and_containers_roundtrip_and_redact_secure_string() {
+        let guid = Uuid::new_v4();
+        let ps = PsValue::Object(
+            PsObject::new()
+                .with("Null", PsValue::Null)
+                .with("Bool", PsValue::Bool(true))
+                .with("I8", PsValue::I8(-5))
+                .with("U8", PsValue::U8(200))
+                .with("I16", PsValue::I16(-1000))
+                .with("U16", PsValue::U16(60_000))
+                .with("I32", PsValue::I32(-42))
+                .with("U32", PsValue::U32(42))
+                .with("I64", PsValue::I64(-9_000_000_000))
+                .with("U64", PsValue::U64(9_000_000_000))
+                .with("F32", PsValue::F32(1.5))
+                .with("Db", PsValue::Double(2.75))
+                .with("D", PsValue::Decimal("123.45".into()))
+                .with("C", PsValue::Char('Z'))
+                .with("S", PsValue::String("a&b\r\n_x0041_".into()))
+                .with("BA", PsValue::Bytes(vec![1, 2, 3, 4]))
+                .with("DT", PsValue::DateTime("2026-12-04T00:00:00Z".into()))
+                .with("TS", PsValue::Duration("PT5S".into()))
+                .with("G", PsValue::Guid(guid))
+                .with("Ver", PsValue::Version("7.4.0".into()))
+                .with("Uri", PsValue::Uri("https://example.invalid".into()))
+                .with("Xml", PsValue::Xml("<a/>".into()))
+                .with("Sbk", PsValue::ScriptBlock("Get-Date".into()))
+                .with("SS", PsValue::SecureString("super-secret-value".into()))
+                .with(
+                    "List",
+                    PsValue::List(vec![PsValue::I32(1), PsValue::String("two".into())]),
+                )
+                .with(
+                    "Dict",
+                    PsValue::Dict(vec![(PsValue::String("k".into()), PsValue::Bool(false))]),
+                ),
+        );
+
+        let g = ClixmlGraph::from_ps_value(&ps);
+        let debug = format!("{g:?}");
+        assert!(
+            !debug.contains("super-secret-value"),
+            "Debug must redact SecureString: {debug}"
+        );
+        assert!(debug.contains("SecureString(<redacted>)"), "{debug}");
+
+        let xml = to_clixml_graph(&g);
+        let parsed = parse_clixml_graph(&xml).unwrap();
+        let back = parsed.to_ps_values().unwrap();
+        assert_eq!(back.len(), 1);
+        let orig_props = ps.properties().unwrap();
+        let back_props = back[0].properties().unwrap();
+        assert_eq!(orig_props.get("Null"), back_props.get("Null"));
+        assert_eq!(orig_props.get("S"), back_props.get("S"));
+        assert_eq!(orig_props.get("G"), back_props.get("G"));
+        assert_eq!(orig_props.get("SS"), back_props.get("SS"));
+        // List / Dict properties serialize as `<Obj><LST>/<DCT></Obj>`, which
+        // decode as `<Obj>` nodes with `_value` (matching `decode.rs`).
+        let list_node = parsed
+            .get(parsed.roots()[0].as_ref().unwrap())
+            .unwrap()
+            .get("List")
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            parsed.get(list_node).unwrap().as_list(),
+            Some(&[GraphValue::I32(1), GraphValue::String("two".into())][..])
+        );
+        let dict_node = parsed
+            .get(parsed.roots()[0].as_ref().unwrap())
+            .unwrap()
+            .get("Dict")
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            parsed.get(dict_node).unwrap().as_dict(),
+            Some(&[(GraphValue::String("k".into()), GraphValue::Bool(false))][..])
+        );
+    }
+
+    #[test]
+    fn dangling_ref_bom_objs_wrapper_and_nesting_limit() {
+        let xml = "\u{FEFF}<Objs><Obj RefId=\"0\"/><Ref RefId=\"999\"/><Ref/><S/></Objs>";
+        let g = parse_clixml_graph(xml).unwrap();
+        assert_eq!(g.roots().len(), 4);
+        assert!(g.roots()[0].as_ref().is_some());
+        assert!(g.roots()[1].is_null());
+        assert!(g.roots()[2].is_null());
+        assert_eq!(g.roots()[3].as_str(), Some(""));
+
+        // Exceeding MAX_NESTING_DEPTH must return a clean Clixml error.
+        let mut deep = String::new();
+        for i in 0..=MAX_NESTING_DEPTH {
+            let _ = write!(deep, r#"<Obj RefId="{i}"><MS>"#);
+        }
+        deep.push_str("<S N=\"X\">hi</S>");
+        for _ in 0..=MAX_NESTING_DEPTH {
+            deep.push_str("</MS></Obj>");
+        }
+        let err = parse_clixml_graph(&deep).unwrap_err();
+        assert!(matches!(err, PsrpError::Clixml(_)), "{err:?}");
+    }
+
+    #[test]
+    fn shared_object_across_dict_keys_and_values_and_multiple_roots() {
+        // Mirrors PowerShell's real `$o = [pscustomobject]@{Name='x'}; @($o, @{k=$o})`
+        let xml = concat!(
+            r#"<Objs Version="1.1.0.1">"#,
+            r#"<Obj RefId="0"><MS><S N="Name">shared</S></MS></Obj>"#,
+            r#"<Obj RefId="1"><DCT><En><S N="Key">a</S><Ref N="Value" RefId="0"/></En><En><Ref N="Key" RefId="0"/><I32 N="Value">5</I32></En></DCT></Obj>"#,
+            r#"</Objs>"#,
+        );
+        let g = parse_clixml_graph(xml).unwrap();
+        assert_eq!(g.roots().len(), 2);
+        let shared = g.roots()[0].as_ref().unwrap();
+        assert_eq!(g.ref_count(shared), 3);
+
+        let encoded = to_clixml_graph(&g);
+        assert!(
+            encoded.contains(r#"<Ref N="Value" RefId="0"/>"#),
+            "{encoded}"
+        );
+        assert!(encoded.contains(r#"<Ref N="Key" RefId="0"/>"#), "{encoded}");
+        assert_eq!(parse_clixml_graph(&encoded).unwrap(), g);
+    }
+
+    #[test]
+    fn graph_accessors_and_conversions() {
+        let mut g = ClixmlGraph::new();
+        assert!(g.is_empty());
+        let id = g.add_object(GraphObject::new().with("Flag", true).with("Count", 7i32));
+        g.add_root(id);
+        assert!(!g.is_empty());
+        assert_eq!(id.index(), 0);
+
+        assert_eq!(GraphValue::from(true).as_bool(), Some(true));
+        assert_eq!(GraphValue::from(10i32).as_i32(), Some(10));
+        assert_eq!(GraphValue::from(10i64).as_i64(), Some(10));
+        assert_eq!(GraphValue::from(10u32).as_i32(), Some(10));
+        assert_eq!(GraphValue::from(10u64).as_i64(), Some(10));
+        assert_eq!(GraphValue::from("hi").as_str(), Some("hi"));
+        assert_eq!(GraphValue::from(String::from("s")).as_str(), Some("s"));
+        assert_eq!(GraphValue::from(1.5f64), GraphValue::Double(1.5));
+        assert_eq!(GraphValue::from(Uuid::nil()), GraphValue::Guid(Uuid::nil()));
+        assert_eq!(
+            GraphValue::from(vec![GraphValue::Null]).as_list(),
+            Some(&[GraphValue::Null][..])
+        );
+        // Dangling NodeId encodes cleanly to <Nil/> and materializes to Null.
+        let mut dangling = ClixmlGraph::new();
+        dangling.add_root(NodeId(99));
+        assert_eq!(to_clixml_graph(&dangling), "<Nil/>");
+        assert_eq!(dangling.to_ps_values().unwrap(), vec![PsValue::Null]);
+    }
+
+    #[test]
+    fn empty_elements_non_self_closing_refs_props_and_eof_errors() {
+        let xml = concat!(
+            r#"<Objs>"#,
+            r#"<Obj RefId="0"><TN RefId="0"><T>T1</T></TN><ToString/><Props><Nil N="Empty"/><S N="A">ok</S></Props></Obj>"#,
+            r#"<Obj RefId="1"><TNRef RefId="0"></TNRef><LST/></Obj>"#,
+            r#"<Obj RefId="2"><DCT/></Obj>"#,
+            r#"<Obj RefId="3"><Ref RefId="0"/></Obj>"#,
+            r#"<Ref RefId="0">ignored-child</Ref>"#,
+            r#"<Obj RefId="4"><DCT><En></En><En><S N="Key">k</S><Nil N="Value"/></En></DCT></Obj>"#,
+            r#"<SBK/><BA/><SS/><XD/><URI/><Version/><DT/><TS/><Unknown/>"#,
+            r#"</Objs>"#,
+        );
+        let g = parse_clixml_graph(xml).unwrap();
+        assert_eq!(g.roots().len(), 14);
+        let id0 = g.roots()[0].as_ref().unwrap();
+        let id1 = g.roots()[1].as_ref().unwrap();
+        let id2 = g.roots()[2].as_ref().unwrap();
+        let id3 = g.roots()[3].as_ref().unwrap();
+        let id4 = g.roots()[5].as_ref().unwrap();
+        assert_eq!(g.get(id0).unwrap().to_string.as_deref(), Some(""));
+        assert!(g.get(id0).unwrap().get("Empty").unwrap().is_null());
+        assert_eq!(g.get(id1).unwrap().type_names, vec!["T1"]);
+        assert_eq!(g.get(id1).unwrap().as_list(), Some(&[][..]));
+        assert_eq!(g.get(id2).unwrap().as_dict(), Some(&[][..]));
+        assert_eq!(
+            g.get(id3)
+                .unwrap()
+                .get("_value")
+                .and_then(GraphValue::as_ref),
+            Some(id0)
+        );
+        assert_eq!(g.roots()[4].as_ref(), Some(id0));
+        assert_eq!(
+            g.get(id4).unwrap().as_dict(),
+            Some(
+                &[
+                    (GraphValue::Null, GraphValue::Null),
+                    (GraphValue::String("k".into()), GraphValue::Null),
+                ][..]
+            )
+        );
+
+        // Round-trip special floats, non-BMP char, and duplicate Obj RefId overwrite.
+        let mut special = ClixmlGraph::new();
+        let n = special.add_object(
+            GraphObject::new()
+                .with("Inf", GraphValue::Double(f64::INFINITY))
+                .with("NegInf", GraphValue::Double(f64::NEG_INFINITY))
+                .with("Emoji", GraphValue::Char('😀')),
+        );
+        special.add_root(n);
+        let wire = to_clixml_graph(&special);
+        let back = parse_clixml_graph(&wire).unwrap();
+        let bn = back.get(back.roots()[0].as_ref().unwrap()).unwrap();
+        assert_eq!(bn.get("Inf"), Some(&GraphValue::Double(f64::INFINITY)));
+        assert_eq!(
+            bn.get("NegInf"),
+            Some(&GraphValue::Double(f64::NEG_INFINITY))
+        );
+        assert_eq!(
+            bn.get("Emoji"),
+            Some(&GraphValue::Char(char::REPLACEMENT_CHARACTER))
+        );
+
+        // Duplicate RefId overwrites lookup table without corrupting earlier node.
+        let dup = concat!(
+            r#"<Obj RefId="0"><MS><S N="V">first</S></MS></Obj>"#,
+            r#"<Obj RefId="0"><MS><S N="V">second</S></MS></Obj>"#,
+            r#"<Ref RefId="0"/>"#,
+        );
+        let dg = parse_clixml_graph(dup).unwrap();
+        assert_eq!(dg.node_count(), 2);
+        assert_eq!(dg.roots()[2].as_ref(), dg.roots()[1].as_ref());
+        assert_ne!(dg.roots()[0].as_ref(), dg.roots()[1].as_ref());
+
+        // Truncated XML documents fail cleanly with PsrpError::Clixml.
+        for bad in [
+            "<Objs>",
+            "<Obj RefId=\"0\">",
+            "<Obj RefId=\"0\"><MS>",
+            "<Obj RefId=\"0\"><LST>",
+            "<Obj RefId=\"0\"><DCT>",
+            "<Obj RefId=\"0\"><DCT><En>",
+        ] {
+            let err = parse_clixml_graph(bad).unwrap_err();
+            assert!(matches!(err, PsrpError::Clixml(_)), "{bad} => {err:?}");
+        }
+    }
+}

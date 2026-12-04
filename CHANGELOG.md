@@ -8,6 +8,22 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Opt-in `<Ref>`-preserving CLIXML graph codec (`ClixmlGraph`)**:
+  - New types `ClixmlGraph`, `NodeId`, `GraphObject`, and `GraphValue`
+    (`#[non_exhaustive]`, redacting `SecureString` in `Debug`), plus
+    `parse_clixml_graph`, `parse_clixml_graph_with_limit`, and `to_clixml_graph`
+    in `psrp_rs::clixml` (all re-exported at crate root), leaving the default
+    tree-based `PsValue` / `parse_clixml` / `to_clixml` API unchanged.
+  - Allocates one arena `NodeId` per `<Obj>` before decoding its body,
+    preserving both shared DAG diamonds (`[Ref(0), Ref(0)]`) and true cycles
+    (`0 -> 0`, `0 -> 1 -> 0`) in `O(V + E)` memory under `MAX_NESTING_DEPTH`,
+    `DEFAULT_MAX_DECODED_SIZE`, and `<TNRef>` budgets.
+  - Iterative heap-stack encoder (`to_clixml_graph`) emits `<Ref RefId="…"/>`
+    for shared and cyclic edges and `<TNRef RefId="…"/>` for repeated type-name
+    hierarchies with zero recursion.
+  - Graph inspection and conversion helpers: `has_cycles`, `has_shared_refs`,
+    `ref_count`, `from_ps_value` / `from_ps_values`, and budget-bounded
+    `to_ps_values` / `to_ps_values_with_limit`.
 - **Concurrent pipelines (`max_runspaces > 1`)**:
   - New `ConcurrentRunspacePool` and `ConcurrentPipelineHandle` in
     `psrp_rs::concurrent` (re-exported at crate root), multiplexing up to

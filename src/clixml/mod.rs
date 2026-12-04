@@ -10,15 +10,22 @@
 //! * Complex types — `<Obj>` with member sets (`<MS>` / `<Props>`),
 //!   `<LST>` / `<IE>` / `<QUE>` / `<STK>`, `<DCT>`.
 //! * Reference resolution — `<Ref>` and `<TNRef>` look up previously
-//!   seen ids in the current `parse_clixml` call.
+//!   seen ids in the current `parse_clixml` call. For shared object identity
+//!   and cyclic `<Ref>` round-tripping, see the opt-in [`ClixmlGraph`] API
+//!   ([`parse_clixml_graph`], [`to_clixml_graph`]).
 //!
 //! Unknown or unsupported XML is skipped on decode rather than failing.
 
 pub(crate) mod decode;
 pub(crate) mod encode;
+pub(crate) mod graph;
 
 pub use decode::{DEFAULT_MAX_DECODED_SIZE, MAX_NESTING_DEPTH, parse_clixml};
 pub use encode::{RefIdAllocator, escape, ps_enum, ps_host_info, ps_host_info_null, to_clixml};
+pub use graph::{
+    ClixmlGraph, GraphObject, GraphValue, NodeId, parse_clixml_graph,
+    parse_clixml_graph_with_limit, to_clixml_graph,
+};
 
 use indexmap::IndexMap;
 use uuid::Uuid;
@@ -1718,5 +1725,30 @@ mod serde_tests {
             payload: Some(Box::new(Value::Bytes(vec![1, 2, 3]))),
         };
         assert!(from_value::<PsValue>(bad_guid_bytes, false).is_err());
+    }
+
+    #[test]
+    fn clixml_graph_roundtrips_with_cycles_and_shared_refs() {
+        let mut g = ClixmlGraph::new();
+        let a = g.add_object(
+            GraphObject::new()
+                .with_type_names(["Graph.Node", "System.Object"])
+                .with_to_string("node-a")
+                .with("Name", "root"),
+        );
+        let b = g.add_object(GraphObject::new().with("Back", a));
+        g.get_mut(a)
+            .unwrap()
+            .properties
+            .insert("Child".into(), GraphValue::Ref(b));
+        g.add_root(a);
+        g.add_root(b);
+
+        for human_readable in [true, false] {
+            let decoded = roundtrip(&g, human_readable);
+            assert_eq!(decoded, g);
+            assert!(decoded.has_cycles());
+            assert!(decoded.has_shared_refs());
+        }
     }
 }

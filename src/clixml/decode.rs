@@ -168,7 +168,7 @@ const REF_BUDGET_PER_BYTE: u64 = 8;
 /// A length as a weight. `usize` fits `u64` on every supported target; the
 /// saturation only makes the conversion total, and a saturated weight just
 /// exhausts the budget sooner.
-fn weight_of_len(len: usize) -> u64 {
+pub(super) fn weight_of_len(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
@@ -187,7 +187,7 @@ fn ref_budget(xml_len: usize) -> u64 {
 /// forty bytes). What is refused is the product: a long list stored once and
 /// named by thousands of empty objects. The absolute bound on what a document
 /// decodes to is [`DecodeBudget`], which these copies are charged to as well.
-fn type_names_budget(xml_len: usize) -> u64 {
+pub(super) fn type_names_budget(xml_len: usize) -> u64 {
     REF_BUDGET_FLOOR.saturating_add(weight_of_len(xml_len).saturating_mul(REF_BUDGET_PER_BYTE))
 }
 
@@ -323,7 +323,7 @@ impl DecoderState {
 }
 
 /// What one [`PsValue`] takes inline, wherever it sits.
-fn node_size() -> u64 {
+pub(super) fn node_size() -> u64 {
     weight_of_len(std::mem::size_of::<PsValue>())
 }
 
@@ -333,7 +333,7 @@ const ENTRY_SIZE: u64 = 48;
 
 /// What `v` takes by itself: its node, and its text or bytes. The children
 /// of a container are not counted (they were when they were decoded).
-fn own_size(v: &PsValue) -> u64 {
+pub(super) fn own_size(v: &PsValue) -> u64 {
     let payload = match v {
         PsValue::String(s)
         | PsValue::Decimal(s)
@@ -352,12 +352,12 @@ fn own_size(v: &PsValue) -> u64 {
 }
 
 /// What a property named `name` costs, its value aside.
-fn entry_size(name: &str) -> u64 {
+pub(super) fn entry_size(name: &str) -> u64 {
     ENTRY_SIZE.saturating_add(weight_of_len(name.len()))
 }
 
 /// What a list of type names costs: each one's text and `String` header.
-fn type_names_size(names: &[String]) -> u64 {
+pub(super) fn type_names_size(names: &[String]) -> u64 {
     let header = weight_of_len(std::mem::size_of::<String>());
     names.iter().fold(0, |size: u64, name| {
         size.saturating_add(header)
@@ -390,7 +390,7 @@ fn deep_size(v: &PsValue) -> u64 {
 
 /// The weight of a list of type names, as [`measure`] counts it in an object:
 /// one per name, plus its length.
-fn type_names_weight(names: &[String]) -> u64 {
+pub(super) fn type_names_weight(names: &[String]) -> u64 {
     names.iter().fold(0, |weight: u64, name| {
         weight
             .saturating_add(weight_of_len(name.len()))
@@ -422,7 +422,7 @@ fn attributes<'a>(e: &'a BytesStart<'_>) -> impl Iterator<Item = Attribute<'a>> 
 /// `&`, `<`, `>`, `"`, `'` or a control character — and because the
 /// re-encoder escapes the result again, the damage compounds on every
 /// hop (`&lt;` becomes `&amp;lt;` becomes `&amp;amp;lt;` …).
-fn name_attr(e: &BytesStart) -> Result<Option<String>> {
+pub(super) fn name_attr(e: &BytesStart) -> Result<Option<String>> {
     for attr in attributes(e) {
         if attr.key.as_ref() == "N" {
             let unescaped = attr
@@ -435,7 +435,7 @@ fn name_attr(e: &BytesStart) -> Result<Option<String>> {
 }
 
 /// Read the `RefId="…"` attribute of an `<Obj>` / `<TN>`.
-fn ref_id_attr(e: &BytesStart) -> Result<Option<String>> {
+pub(super) fn ref_id_attr(e: &BytesStart) -> Result<Option<String>> {
     for attr in attributes(e) {
         if attr.key.as_ref() == "RefId" {
             let unescaped = attr
@@ -547,21 +547,21 @@ fn measure(v: &PsValue) -> (u64, u32) {
 }
 
 #[inline(never)]
-fn read_xml_event<'a>(reader: &mut Reader<&'a [u8]>) -> Result<Event<'a>> {
+pub(super) fn read_xml_event<'a>(reader: &mut Reader<&'a [u8]>) -> Result<Event<'a>> {
     reader
         .read_event()
         .map_err(|e| PsrpError::clixml(e.to_string()))
 }
 
 #[inline(never)]
-fn nesting_depth_error() -> PsrpError {
+pub(super) fn nesting_depth_error() -> PsrpError {
     PsrpError::clixml(format!(
         "CLIXML nested deeper than {MAX_NESTING_DEPTH} levels"
     ))
 }
 
 #[inline(never)]
-fn eof_error(msg: &'static str) -> PsrpError {
+pub(super) fn eof_error(msg: &'static str) -> PsrpError {
     PsrpError::clixml(msg)
 }
 
@@ -815,7 +815,10 @@ fn parse_ref_element(
 }
 
 #[inline(never)]
-fn parse_scalar_element(reader: &mut Reader<&[u8]>, e: &BytesStart) -> Result<Option<PsValue>> {
+pub(super) fn parse_scalar_element(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+) -> Result<Option<PsValue>> {
     match e.name().as_ref() {
         "S" => {
             let text = read_text(reader, "S")?;
@@ -1224,7 +1227,7 @@ fn parse_dict_entry(
     Ok((or_null(key, state)?, or_null(val, state)?))
 }
 
-fn parse_type_names(reader: &mut Reader<&[u8]>) -> Result<Vec<String>> {
+pub(super) fn parse_type_names(reader: &mut Reader<&[u8]>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut buf = Vec::new();
     loop {
@@ -1245,7 +1248,7 @@ fn parse_type_names(reader: &mut Reader<&[u8]>) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<String> {
+pub(super) fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<String> {
     let mut out = String::new();
     let mut buf = Vec::new();
     loop {
@@ -1294,7 +1297,7 @@ fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<String> {
 /// elements, so it must stay bounded by the input size rather than by
 /// the stack. The counter saturates instead of wrapping so that a
 /// pathologically long run of start tags cannot overflow it.
-fn skip_to_end(reader: &mut Reader<&[u8]>) -> Result<()> {
+pub(super) fn skip_to_end(reader: &mut Reader<&[u8]>) -> Result<()> {
     let mut depth: usize = 1;
     let mut buf = Vec::new();
     loop {
