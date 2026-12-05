@@ -18,6 +18,373 @@
 
 pub(crate) mod decode;
 pub(crate) mod encode;
+
+/// Shared `Debug`, `Display`, scalar/container accessors, and `From<T>`
+/// implementations common to both [`PsValue`] and [`GraphValue`].
+macro_rules! impl_clixml_value_common {
+    (
+        $ty:ident,
+        debug_extra: |$df:ident, $dtuple:ident| $debug_pat:pat => $debug_expr:expr,
+        display_extra: |$f:ident| $display_pat:pat => $display_expr:expr $(,)?
+    ) => {
+        impl std::fmt::Debug for $ty {
+            /// What `#[derive(Debug)]` would print, `{:#?}` included, with the
+            /// content of a `SecureString` left out: it is a secret in clear when a
+            /// [`PsHost`](crate::PsHost) returned it, and values get printed (an
+            /// `assert_eq!`, a `tracing` field, an error message built from an
+            /// unexpected value).
+            fn fmt(&self, $df: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fn $dtuple(
+                    f: &mut std::fmt::Formatter<'_>,
+                    name: &str,
+                    field: &dyn std::fmt::Debug,
+                ) -> std::fmt::Result {
+                    f.debug_tuple(name).field(field).finish()
+                }
+                match self {
+                    Self::Null => $df.write_str("Null"),
+                    Self::Bool(v) => $dtuple($df, "Bool", v),
+                    Self::I8(v) => $dtuple($df, "I8", v),
+                    Self::U8(v) => $dtuple($df, "U8", v),
+                    Self::I16(v) => $dtuple($df, "I16", v),
+                    Self::U16(v) => $dtuple($df, "U16", v),
+                    Self::I32(v) => $dtuple($df, "I32", v),
+                    Self::U32(v) => $dtuple($df, "U32", v),
+                    Self::I64(v) => $dtuple($df, "I64", v),
+                    Self::U64(v) => $dtuple($df, "U64", v),
+                    Self::F32(v) => $dtuple($df, "F32", v),
+                    Self::Double(v) => $dtuple($df, "Double", v),
+                    Self::Decimal(v) => $dtuple($df, "Decimal", v),
+                    Self::Char(v) => $dtuple($df, "Char", v),
+                    Self::String(v) => $dtuple($df, "String", v),
+                    Self::Bytes(v) => $dtuple($df, "Bytes", v),
+                    Self::DateTime(v) => $dtuple($df, "DateTime", v),
+                    Self::Duration(v) => $dtuple($df, "Duration", v),
+                    Self::Guid(v) => $dtuple($df, "Guid", v),
+                    Self::Version(v) => $dtuple($df, "Version", v),
+                    Self::Uri(v) => $dtuple($df, "Uri", v),
+                    Self::Xml(v) => $dtuple($df, "Xml", v),
+                    Self::ScriptBlock(v) => $dtuple($df, "ScriptBlock", v),
+                    Self::SecureString(_) => {
+                        $dtuple($df, "SecureString", &format_args!("<redacted>"))
+                    }
+                    Self::List(v) => $dtuple($df, "List", v),
+                    Self::Dict(v) => $dtuple($df, "Dict", v),
+                    $debug_pat => $debug_expr,
+                }
+            }
+        }
+
+        impl std::fmt::Display for $ty {
+            /// Human-readable formatting of a PowerShell value.
+            ///
+            /// `SecureString` is always rendered as `<SecureString>` so secrets
+            /// are never printed accidentally.
+            fn fmt(&self, $f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    Self::Null => $f.write_str("null"),
+                    Self::Bool(v) => write!($f, "{v}"),
+                    Self::I8(v) => write!($f, "{v}"),
+                    Self::U8(v) => write!($f, "{v}"),
+                    Self::I16(v) => write!($f, "{v}"),
+                    Self::U16(v) => write!($f, "{v}"),
+                    Self::I32(v) => write!($f, "{v}"),
+                    Self::U32(v) => write!($f, "{v}"),
+                    Self::I64(v) => write!($f, "{v}"),
+                    Self::U64(v) => write!($f, "{v}"),
+                    Self::F32(v) => write!($f, "{v}"),
+                    Self::Double(v) => write!($f, "{v}"),
+                    Self::Char(c) => write!($f, "{c}"),
+                    Self::String(s)
+                    | Self::Decimal(s)
+                    | Self::DateTime(s)
+                    | Self::Duration(s)
+                    | Self::Version(s)
+                    | Self::Uri(s)
+                    | Self::Xml(s)
+                    | Self::ScriptBlock(s) => $f.write_str(s),
+                    Self::Bytes(b) => write!($f, "<{} bytes>", b.len()),
+                    Self::Guid(g) => write!($f, "{g}"),
+                    Self::SecureString(_) => $f.write_str("<SecureString>"),
+                    Self::List(items) => {
+                        $f.write_str("[")?;
+                        for (idx, item) in items.iter().enumerate() {
+                            if idx > 0 {
+                                $f.write_str(", ")?;
+                            }
+                            write!($f, "{item}")?;
+                        }
+                        $f.write_str("]")
+                    }
+                    Self::Dict(entries) => {
+                        $f.write_str("{")?;
+                        for (idx, (k, v)) in entries.iter().enumerate() {
+                            if idx > 0 {
+                                $f.write_str(", ")?;
+                            }
+                            write!($f, "{k}: {v}")?;
+                        }
+                        $f.write_str("}")
+                    }
+                    $display_pat => $display_expr,
+                }
+            }
+        }
+
+        impl $ty {
+            /// True when this value is `Null`.
+            #[must_use]
+            pub fn is_null(&self) -> bool {
+                matches!(self, Self::Null)
+            }
+
+            /// Get a string if this value is one of the string-like variants
+            /// (`String`, `Version`, `Uri`, `Xml`, `ScriptBlock`, `Decimal`,
+            /// `DateTime`, `Duration`, `SecureString`).
+            #[must_use]
+            pub fn as_str(&self) -> Option<&str> {
+                match self {
+                    Self::String(s)
+                    | Self::Version(s)
+                    | Self::Uri(s)
+                    | Self::Xml(s)
+                    | Self::ScriptBlock(s)
+                    | Self::Decimal(s)
+                    | Self::DateTime(s)
+                    | Self::Duration(s)
+                    | Self::SecureString(s) => Some(s.as_str()),
+                    _ => None,
+                }
+            }
+
+            /// Get an `i32` if this value is a supported integer variant (`I8`, `I16`,
+            /// `I32`, `I64`, `U8`, `U16`, or `U32`) that fits in `i32` without
+            /// overflow.
+            ///
+            /// Returns `None` for values outside `i32::MIN..=i32::MAX`, for `U64`,
+            /// and for non-integer variants.
+            #[must_use]
+            pub fn as_i32(&self) -> Option<i32> {
+                match self {
+                    Self::I8(v) => Some(i32::from(*v)),
+                    Self::I16(v) => Some(i32::from(*v)),
+                    Self::I32(v) => Some(*v),
+                    Self::I64(v) => i32::try_from(*v).ok(),
+                    Self::U8(v) => Some(i32::from(*v)),
+                    Self::U16(v) => Some(i32::from(*v)),
+                    Self::U32(v) => i32::try_from(*v).ok(),
+                    _ => None,
+                }
+            }
+
+            /// Get an `i64` if this value is any integer variant fitting in `i64`.
+            #[must_use]
+            pub fn as_i64(&self) -> Option<i64> {
+                match self {
+                    Self::I8(v) => Some(i64::from(*v)),
+                    Self::I16(v) => Some(i64::from(*v)),
+                    Self::I32(v) => Some(i64::from(*v)),
+                    Self::I64(v) => Some(*v),
+                    Self::U8(v) => Some(i64::from(*v)),
+                    Self::U16(v) => Some(i64::from(*v)),
+                    Self::U32(v) => Some(i64::from(*v)),
+                    Self::U64(v) => i64::try_from(*v).ok(),
+                    _ => None,
+                }
+            }
+
+            /// Get a `u32` if this value is an integer variant whose value fits in
+            /// `0..=u32::MAX`.
+            #[must_use]
+            pub fn as_u32(&self) -> Option<u32> {
+                match self {
+                    Self::U8(v) => Some(u32::from(*v)),
+                    Self::U16(v) => Some(u32::from(*v)),
+                    Self::U32(v) => Some(*v),
+                    Self::U64(v) => u32::try_from(*v).ok(),
+                    Self::I8(v) => u32::try_from(*v).ok(),
+                    Self::I16(v) => u32::try_from(*v).ok(),
+                    Self::I32(v) => u32::try_from(*v).ok(),
+                    Self::I64(v) => u32::try_from(*v).ok(),
+                    _ => None,
+                }
+            }
+
+            /// Get a `u64` if this value is a non-negative integer variant.
+            #[must_use]
+            pub fn as_u64(&self) -> Option<u64> {
+                match self {
+                    Self::U8(v) => Some(u64::from(*v)),
+                    Self::U16(v) => Some(u64::from(*v)),
+                    Self::U32(v) => Some(u64::from(*v)),
+                    Self::U64(v) => Some(*v),
+                    Self::I8(v) => u64::try_from(*v).ok(),
+                    Self::I16(v) => u64::try_from(*v).ok(),
+                    Self::I32(v) => u64::try_from(*v).ok(),
+                    Self::I64(v) => u64::try_from(*v).ok(),
+                    _ => None,
+                }
+            }
+
+            /// Get an `f64` if this value is a float (`Double` / `F32`) or an integer
+            /// variant that converts to `f64` without loss of precision
+            /// (`I8`, `U8`, `I16`, `U16`, `I32`, `U32`).
+            #[must_use]
+            pub fn as_f64(&self) -> Option<f64> {
+                match self {
+                    Self::Double(v) => Some(*v),
+                    Self::F32(v) => Some(f64::from(*v)),
+                    Self::I8(v) => Some(f64::from(*v)),
+                    Self::U8(v) => Some(f64::from(*v)),
+                    Self::I16(v) => Some(f64::from(*v)),
+                    Self::U16(v) => Some(f64::from(*v)),
+                    Self::I32(v) => Some(f64::from(*v)),
+                    Self::U32(v) => Some(f64::from(*v)),
+                    _ => None,
+                }
+            }
+
+            /// Get a `bool` if this value is `Bool`, else `None`.
+            #[must_use]
+            pub fn as_bool(&self) -> Option<bool> {
+                if let Self::Bool(v) = self {
+                    Some(*v)
+                } else {
+                    None
+                }
+            }
+
+            /// Access the elements if this value is `List`.
+            #[must_use]
+            pub fn as_list(&self) -> Option<&[$ty]> {
+                if let Self::List(items) = self {
+                    Some(items.as_slice())
+                } else {
+                    None
+                }
+            }
+
+            /// Access the key-value entries if this value is `Dict`.
+            #[must_use]
+            pub fn as_dict(&self) -> Option<&[($ty, $ty)]> {
+                if let Self::Dict(entries) = self {
+                    Some(entries.as_slice())
+                } else {
+                    None
+                }
+            }
+        }
+
+        impl From<&str> for $ty {
+            fn from(v: &str) -> Self {
+                Self::String(v.to_owned())
+            }
+        }
+
+        impl From<String> for $ty {
+            fn from(v: String) -> Self {
+                Self::String(v)
+            }
+        }
+
+        impl From<bool> for $ty {
+            fn from(v: bool) -> Self {
+                Self::Bool(v)
+            }
+        }
+
+        impl From<i8> for $ty {
+            fn from(v: i8) -> Self {
+                Self::I8(v)
+            }
+        }
+
+        impl From<i16> for $ty {
+            fn from(v: i16) -> Self {
+                Self::I16(v)
+            }
+        }
+
+        impl From<i32> for $ty {
+            fn from(v: i32) -> Self {
+                Self::I32(v)
+            }
+        }
+
+        impl From<i64> for $ty {
+            fn from(v: i64) -> Self {
+                Self::I64(v)
+            }
+        }
+
+        impl From<u8> for $ty {
+            fn from(v: u8) -> Self {
+                Self::U8(v)
+            }
+        }
+
+        impl From<u16> for $ty {
+            fn from(v: u16) -> Self {
+                Self::U16(v)
+            }
+        }
+
+        impl From<u32> for $ty {
+            fn from(v: u32) -> Self {
+                Self::U32(v)
+            }
+        }
+
+        impl From<u64> for $ty {
+            fn from(v: u64) -> Self {
+                Self::U64(v)
+            }
+        }
+
+        impl From<f32> for $ty {
+            fn from(v: f32) -> Self {
+                Self::F32(v)
+            }
+        }
+
+        impl From<f64> for $ty {
+            fn from(v: f64) -> Self {
+                Self::Double(v)
+            }
+        }
+
+        impl From<char> for $ty {
+            fn from(v: char) -> Self {
+                Self::Char(v)
+            }
+        }
+
+        impl From<Vec<u8>> for $ty {
+            fn from(v: Vec<u8>) -> Self {
+                Self::Bytes(v)
+            }
+        }
+
+        impl From<&[u8]> for $ty {
+            fn from(v: &[u8]) -> Self {
+                Self::Bytes(v.to_vec())
+            }
+        }
+
+        impl From<Uuid> for $ty {
+            fn from(v: Uuid) -> Self {
+                Self::Guid(v)
+            }
+        }
+
+        impl From<Vec<$ty>> for $ty {
+            fn from(v: Vec<$ty>) -> Self {
+                Self::List(v)
+            }
+        }
+    };
+}
+
 pub(crate) mod graph;
 
 pub use decode::{DEFAULT_MAX_DECODED_SIZE, MAX_NESTING_DEPTH, parse_clixml};
@@ -142,118 +509,25 @@ pub enum PsValue {
     Object(PsObject),
 }
 
-impl std::fmt::Debug for PsValue {
-    /// What `#[derive(Debug)]` would print, `{:#?}` included, with the
-    /// content of a `SecureString` left out: it is a secret in clear when a
-    /// [`PsHost`](crate::PsHost) returned it, and values get printed (an
-    /// `assert_eq!`, a `tracing` field, an error message built from an
-    /// unexpected value).
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        fn tuple(
-            f: &mut std::fmt::Formatter<'_>,
-            name: &str,
-            field: &dyn std::fmt::Debug,
-        ) -> std::fmt::Result {
-            f.debug_tuple(name).field(field).finish()
+impl_clixml_value_common!(
+    PsValue,
+    debug_extra: |f, tuple| Self::Object(v) => tuple(f, "Object", v),
+    display_extra: |f| Self::Object(obj) => {
+        if let Some(ts) = &obj.to_string {
+            return f.write_str(ts);
         }
-        match self {
-            Self::Null => f.write_str("Null"),
-            Self::Bool(v) => tuple(f, "Bool", v),
-            Self::I8(v) => tuple(f, "I8", v),
-            Self::U8(v) => tuple(f, "U8", v),
-            Self::I16(v) => tuple(f, "I16", v),
-            Self::U16(v) => tuple(f, "U16", v),
-            Self::I32(v) => tuple(f, "I32", v),
-            Self::U32(v) => tuple(f, "U32", v),
-            Self::I64(v) => tuple(f, "I64", v),
-            Self::U64(v) => tuple(f, "U64", v),
-            Self::F32(v) => tuple(f, "F32", v),
-            Self::Double(v) => tuple(f, "Double", v),
-            Self::Decimal(v) => tuple(f, "Decimal", v),
-            Self::Char(v) => tuple(f, "Char", v),
-            Self::String(v) => tuple(f, "String", v),
-            Self::Bytes(v) => tuple(f, "Bytes", v),
-            Self::DateTime(v) => tuple(f, "DateTime", v),
-            Self::Duration(v) => tuple(f, "Duration", v),
-            Self::Guid(v) => tuple(f, "Guid", v),
-            Self::Version(v) => tuple(f, "Version", v),
-            Self::Uri(v) => tuple(f, "Uri", v),
-            Self::Xml(v) => tuple(f, "Xml", v),
-            Self::ScriptBlock(v) => tuple(f, "ScriptBlock", v),
-            Self::SecureString(_) => tuple(f, "SecureString", &format_args!("<redacted>")),
-            Self::List(v) => tuple(f, "List", v),
-            Self::Dict(v) => tuple(f, "Dict", v),
-            Self::Object(v) => tuple(f, "Object", v),
+        f.write_str("{")?;
+        for (idx, (k, v)) in obj.properties.iter().enumerate() {
+            if idx > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{k}: {v}")?;
         }
-    }
-}
+        f.write_str("}")
+    },
+);
 
 impl PsValue {
-    /// Get a string if this value is one of the string-like variants
-    /// (`String`, `Version`, `Uri`, `Xml`, `ScriptBlock`, `Decimal`,
-    /// `DateTime`, `Duration`, `SecureString`).
-    #[must_use]
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(s)
-            | Self::Version(s)
-            | Self::Uri(s)
-            | Self::Xml(s)
-            | Self::ScriptBlock(s)
-            | Self::Decimal(s)
-            | Self::DateTime(s)
-            | Self::Duration(s)
-            | Self::SecureString(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    /// Get an `i32` if this value is a supported integer variant (`I8`, `I16`,
-    /// `I32`, `I64`, `U8`, `U16`, or `U32`) that fits in `i32` without
-    /// overflow.
-    ///
-    /// Returns `None` for values outside `i32::MIN..=i32::MAX`, for `U64`,
-    /// and for non-integer variants.
-    #[must_use]
-    pub fn as_i32(&self) -> Option<i32> {
-        match self {
-            Self::I8(v) => Some(i32::from(*v)),
-            Self::I16(v) => Some(i32::from(*v)),
-            Self::I32(v) => Some(*v),
-            Self::I64(v) => i32::try_from(*v).ok(),
-            Self::U8(v) => Some(i32::from(*v)),
-            Self::U16(v) => Some(i32::from(*v)),
-            Self::U32(v) => i32::try_from(*v).ok(),
-            _ => None,
-        }
-    }
-
-    /// Get an `i64` if this value is any integer variant.
-    #[must_use]
-    pub fn as_i64(&self) -> Option<i64> {
-        match self {
-            Self::I8(v) => Some(i64::from(*v)),
-            Self::I16(v) => Some(i64::from(*v)),
-            Self::I32(v) => Some(i64::from(*v)),
-            Self::I64(v) => Some(*v),
-            Self::U8(v) => Some(i64::from(*v)),
-            Self::U16(v) => Some(i64::from(*v)),
-            Self::U32(v) => Some(i64::from(*v)),
-            Self::U64(v) => i64::try_from(*v).ok(),
-            _ => None,
-        }
-    }
-
-    /// Get a `bool` if this value is one, else `None`.
-    #[must_use]
-    pub fn as_bool(&self) -> Option<bool> {
-        if let Self::Bool(v) = self {
-            Some(*v)
-        } else {
-            None
-        }
-    }
-
     /// Access the extended member set if this value is an object.
     #[must_use]
     pub fn properties(&self) -> Option<&IndexMap<String, PsValue>> {
@@ -274,83 +548,6 @@ impl PsValue {
         }
     }
 
-    /// True when this value is [`PsValue::Null`].
-    #[must_use]
-    pub fn is_null(&self) -> bool {
-        matches!(self, Self::Null)
-    }
-
-    /// Get a `u32` if this value is an integer variant whose value fits in
-    /// `0..=u32::MAX`.
-    #[must_use]
-    pub fn as_u32(&self) -> Option<u32> {
-        match self {
-            Self::U8(v) => Some(u32::from(*v)),
-            Self::U16(v) => Some(u32::from(*v)),
-            Self::U32(v) => Some(*v),
-            Self::U64(v) => u32::try_from(*v).ok(),
-            Self::I8(v) => u32::try_from(*v).ok(),
-            Self::I16(v) => u32::try_from(*v).ok(),
-            Self::I32(v) => u32::try_from(*v).ok(),
-            Self::I64(v) => u32::try_from(*v).ok(),
-            _ => None,
-        }
-    }
-
-    /// Get a `u64` if this value is a non-negative integer variant.
-    #[must_use]
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::U8(v) => Some(u64::from(*v)),
-            Self::U16(v) => Some(u64::from(*v)),
-            Self::U32(v) => Some(u64::from(*v)),
-            Self::U64(v) => Some(*v),
-            Self::I8(v) => u64::try_from(*v).ok(),
-            Self::I16(v) => u64::try_from(*v).ok(),
-            Self::I32(v) => u64::try_from(*v).ok(),
-            Self::I64(v) => u64::try_from(*v).ok(),
-            _ => None,
-        }
-    }
-
-    /// Get an `f64` if this value is a float (`Double` / `F32`) or an integer
-    /// variant that converts to `f64` without loss of precision
-    /// (`I8`, `U8`, `I16`, `U16`, `I32`, `U32`).
-    #[must_use]
-    pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Double(v) => Some(*v),
-            Self::F32(v) => Some(f64::from(*v)),
-            Self::I8(v) => Some(f64::from(*v)),
-            Self::U8(v) => Some(f64::from(*v)),
-            Self::I16(v) => Some(f64::from(*v)),
-            Self::U16(v) => Some(f64::from(*v)),
-            Self::I32(v) => Some(f64::from(*v)),
-            Self::U32(v) => Some(f64::from(*v)),
-            _ => None,
-        }
-    }
-
-    /// Access the elements if this value is a [`PsValue::List`].
-    #[must_use]
-    pub fn as_list(&self) -> Option<&[PsValue]> {
-        if let Self::List(items) = self {
-            Some(items.as_slice())
-        } else {
-            None
-        }
-    }
-
-    /// Access the key-value entries if this value is a [`PsValue::Dict`].
-    #[must_use]
-    pub fn as_dict(&self) -> Option<&[(PsValue, PsValue)]> {
-        if let Self::Dict(entries) = self {
-            Some(entries.as_slice())
-        } else {
-            None
-        }
-    }
-
     /// Access the underlying [`PsObject`] if this value is [`PsValue::Object`].
     #[must_use]
     pub fn as_object(&self) -> Option<&PsObject> {
@@ -362,185 +559,9 @@ impl PsValue {
     }
 }
 
-impl std::fmt::Display for PsValue {
-    /// Human-readable formatting of a PowerShell value.
-    ///
-    /// [`PsValue::SecureString`] is always rendered as `<SecureString>` so
-    /// secrets are never printed accidentally.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Null => f.write_str("null"),
-            Self::Bool(v) => write!(f, "{v}"),
-            Self::I8(v) => write!(f, "{v}"),
-            Self::U8(v) => write!(f, "{v}"),
-            Self::I16(v) => write!(f, "{v}"),
-            Self::U16(v) => write!(f, "{v}"),
-            Self::I32(v) => write!(f, "{v}"),
-            Self::U32(v) => write!(f, "{v}"),
-            Self::I64(v) => write!(f, "{v}"),
-            Self::U64(v) => write!(f, "{v}"),
-            Self::F32(v) => write!(f, "{v}"),
-            Self::Double(v) => write!(f, "{v}"),
-            Self::Char(c) => write!(f, "{c}"),
-            Self::String(s)
-            | Self::Decimal(s)
-            | Self::DateTime(s)
-            | Self::Duration(s)
-            | Self::Version(s)
-            | Self::Uri(s)
-            | Self::Xml(s)
-            | Self::ScriptBlock(s) => f.write_str(s),
-            Self::Bytes(b) => write!(f, "<{} bytes>", b.len()),
-            Self::Guid(g) => write!(f, "{g}"),
-            Self::SecureString(_) => f.write_str("<SecureString>"),
-            Self::List(items) => {
-                f.write_str("[")?;
-                for (idx, item) in items.iter().enumerate() {
-                    if idx > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{item}")?;
-                }
-                f.write_str("]")
-            }
-            Self::Dict(entries) => {
-                f.write_str("{")?;
-                for (idx, (k, v)) in entries.iter().enumerate() {
-                    if idx > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{k}: {v}")?;
-                }
-                f.write_str("}")
-            }
-            Self::Object(obj) => {
-                if let Some(ts) = &obj.to_string {
-                    return f.write_str(ts);
-                }
-                f.write_str("{")?;
-                for (idx, (k, v)) in obj.properties.iter().enumerate() {
-                    if idx > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{k}: {v}")?;
-                }
-                f.write_str("}")
-            }
-        }
-    }
-}
-
-impl From<&str> for PsValue {
-    fn from(v: &str) -> Self {
-        Self::String(v.to_owned())
-    }
-}
-
-impl From<String> for PsValue {
-    fn from(v: String) -> Self {
-        Self::String(v)
-    }
-}
-
-impl From<bool> for PsValue {
-    fn from(v: bool) -> Self {
-        Self::Bool(v)
-    }
-}
-
-impl From<i8> for PsValue {
-    fn from(v: i8) -> Self {
-        Self::I8(v)
-    }
-}
-
-impl From<i16> for PsValue {
-    fn from(v: i16) -> Self {
-        Self::I16(v)
-    }
-}
-
-impl From<i32> for PsValue {
-    fn from(v: i32) -> Self {
-        Self::I32(v)
-    }
-}
-
-impl From<i64> for PsValue {
-    fn from(v: i64) -> Self {
-        Self::I64(v)
-    }
-}
-
-impl From<u8> for PsValue {
-    fn from(v: u8) -> Self {
-        Self::U8(v)
-    }
-}
-
-impl From<u16> for PsValue {
-    fn from(v: u16) -> Self {
-        Self::U16(v)
-    }
-}
-
-impl From<u32> for PsValue {
-    fn from(v: u32) -> Self {
-        Self::U32(v)
-    }
-}
-
-impl From<u64> for PsValue {
-    fn from(v: u64) -> Self {
-        Self::U64(v)
-    }
-}
-
-impl From<f32> for PsValue {
-    fn from(v: f32) -> Self {
-        Self::F32(v)
-    }
-}
-
-impl From<f64> for PsValue {
-    fn from(v: f64) -> Self {
-        Self::Double(v)
-    }
-}
-
-impl From<char> for PsValue {
-    fn from(v: char) -> Self {
-        Self::Char(v)
-    }
-}
-
-impl From<Vec<u8>> for PsValue {
-    fn from(v: Vec<u8>) -> Self {
-        Self::Bytes(v)
-    }
-}
-
-impl From<&[u8]> for PsValue {
-    fn from(v: &[u8]) -> Self {
-        Self::Bytes(v.to_vec())
-    }
-}
-
-impl From<Uuid> for PsValue {
-    fn from(v: Uuid) -> Self {
-        Self::Guid(v)
-    }
-}
-
 impl From<PsObject> for PsValue {
     fn from(v: PsObject) -> Self {
         Self::Object(v)
-    }
-}
-
-impl From<Vec<PsValue>> for PsValue {
-    fn from(v: Vec<PsValue>) -> Self {
-        Self::List(v)
     }
 }
 

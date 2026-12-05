@@ -38,7 +38,7 @@ use super::decode::{
     DEFAULT_MAX_DECODED_SIZE, MAX_NESTING_DEPTH, entry_size, eof_error, name_attr,
     nesting_depth_error, node_size as ps_node_size, parse_scalar_element, parse_type_names_bounded,
     read_text_bounded, read_xml_event, ref_id_attr, skip_to_end, type_names_budget,
-    type_names_size, type_names_weight, weight_of_len,
+    type_names_size, weight_of_len,
 };
 use super::encode::{
     RefIdAllocator, base64_encode, escape, escape_attr, format_float, write_simple,
@@ -172,109 +172,13 @@ impl Drop for GraphValue {
     }
 }
 
-impl std::fmt::Display for GraphValue {
-    /// Human-readable formatting mirroring [`PsValue`](super::PsValue)'s
-    /// `Display`. [`GraphValue::SecureString`] is always rendered as
-    /// `<SecureString>`, and [`GraphValue::Ref`] as `<Ref#<id>>`.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Null => f.write_str("null"),
-            Self::Bool(v) => write!(f, "{v}"),
-            Self::I8(v) => write!(f, "{v}"),
-            Self::U8(v) => write!(f, "{v}"),
-            Self::I16(v) => write!(f, "{v}"),
-            Self::U16(v) => write!(f, "{v}"),
-            Self::I32(v) => write!(f, "{v}"),
-            Self::U32(v) => write!(f, "{v}"),
-            Self::I64(v) => write!(f, "{v}"),
-            Self::U64(v) => write!(f, "{v}"),
-            Self::F32(v) => write!(f, "{v}"),
-            Self::Double(v) => write!(f, "{v}"),
-            Self::Char(c) => write!(f, "{c}"),
-            Self::String(s)
-            | Self::Decimal(s)
-            | Self::DateTime(s)
-            | Self::Duration(s)
-            | Self::Version(s)
-            | Self::Uri(s)
-            | Self::Xml(s)
-            | Self::ScriptBlock(s) => f.write_str(s),
-            Self::Bytes(b) => write!(f, "<{} bytes>", b.len()),
-            Self::Guid(g) => write!(f, "{g}"),
-            Self::SecureString(_) => f.write_str("<SecureString>"),
-            Self::Ref(id) => write!(f, "<Ref#{}>", id.index()),
-            Self::List(items) => {
-                f.write_str("[")?;
-                for (idx, item) in items.iter().enumerate() {
-                    if idx > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{item}")?;
-                }
-                f.write_str("]")
-            }
-            Self::Dict(entries) => {
-                f.write_str("{")?;
-                for (idx, (k, v)) in entries.iter().enumerate() {
-                    if idx > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{k}: {v}")?;
-                }
-                f.write_str("}")
-            }
-        }
-    }
-}
-
-impl std::fmt::Debug for GraphValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        fn tuple(
-            f: &mut std::fmt::Formatter<'_>,
-            name: &str,
-            field: &dyn std::fmt::Debug,
-        ) -> std::fmt::Result {
-            f.debug_tuple(name).field(field).finish()
-        }
-        match self {
-            Self::Null => f.write_str("Null"),
-            Self::Bool(v) => tuple(f, "Bool", v),
-            Self::I8(v) => tuple(f, "I8", v),
-            Self::U8(v) => tuple(f, "U8", v),
-            Self::I16(v) => tuple(f, "I16", v),
-            Self::U16(v) => tuple(f, "U16", v),
-            Self::I32(v) => tuple(f, "I32", v),
-            Self::U32(v) => tuple(f, "U32", v),
-            Self::I64(v) => tuple(f, "I64", v),
-            Self::U64(v) => tuple(f, "U64", v),
-            Self::F32(v) => tuple(f, "F32", v),
-            Self::Double(v) => tuple(f, "Double", v),
-            Self::Decimal(v) => tuple(f, "Decimal", v),
-            Self::Char(v) => tuple(f, "Char", v),
-            Self::String(v) => tuple(f, "String", v),
-            Self::Bytes(v) => tuple(f, "Bytes", v),
-            Self::DateTime(v) => tuple(f, "DateTime", v),
-            Self::Duration(v) => tuple(f, "Duration", v),
-            Self::Guid(v) => tuple(f, "Guid", v),
-            Self::Version(v) => tuple(f, "Version", v),
-            Self::Uri(v) => tuple(f, "Uri", v),
-            Self::Xml(v) => tuple(f, "Xml", v),
-            Self::ScriptBlock(v) => tuple(f, "ScriptBlock", v),
-            Self::SecureString(_) => tuple(f, "SecureString", &format_args!("<redacted>")),
-            Self::List(v) => tuple(f, "List", v),
-            Self::Dict(v) => tuple(f, "Dict", v),
-            Self::Ref(v) => tuple(f, "Ref", v),
-        }
-    }
-}
+impl_clixml_value_common!(
+    GraphValue,
+    debug_extra: |f, tuple| Self::Ref(v) => tuple(f, "Ref", v),
+    display_extra: |f| Self::Ref(id) => write!(f, "<Ref#{}>", id.index()),
+);
 
 impl GraphValue {
-    /// True when this value is [`GraphValue::Null`].
-    #[must_use]
-    pub fn is_null(&self) -> bool {
-        matches!(self, Self::Null)
-    }
-
     /// Return the referenced [`NodeId`] if this value is [`GraphValue::Ref`].
     #[must_use]
     pub fn as_ref(&self) -> Option<NodeId> {
@@ -284,246 +188,11 @@ impl GraphValue {
             None
         }
     }
-
-    /// Get a string if this value is a string-like scalar variant.
-    #[must_use]
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(s)
-            | Self::Version(s)
-            | Self::Uri(s)
-            | Self::Xml(s)
-            | Self::ScriptBlock(s)
-            | Self::Decimal(s)
-            | Self::DateTime(s)
-            | Self::Duration(s)
-            | Self::SecureString(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    /// Get an `i32` if this value is an integer variant fitting in `i32`.
-    #[must_use]
-    pub fn as_i32(&self) -> Option<i32> {
-        match self {
-            Self::I8(v) => Some(i32::from(*v)),
-            Self::I16(v) => Some(i32::from(*v)),
-            Self::I32(v) => Some(*v),
-            Self::I64(v) => i32::try_from(*v).ok(),
-            Self::U8(v) => Some(i32::from(*v)),
-            Self::U16(v) => Some(i32::from(*v)),
-            Self::U32(v) => i32::try_from(*v).ok(),
-            _ => None,
-        }
-    }
-
-    /// Get an `i64` if this value is an integer variant fitting in `i64`.
-    #[must_use]
-    pub fn as_i64(&self) -> Option<i64> {
-        match self {
-            Self::I8(v) => Some(i64::from(*v)),
-            Self::I16(v) => Some(i64::from(*v)),
-            Self::I32(v) => Some(i64::from(*v)),
-            Self::I64(v) => Some(*v),
-            Self::U8(v) => Some(i64::from(*v)),
-            Self::U16(v) => Some(i64::from(*v)),
-            Self::U32(v) => Some(i64::from(*v)),
-            Self::U64(v) => i64::try_from(*v).ok(),
-            _ => None,
-        }
-    }
-
-    /// Get a `u32` if this value is an integer variant fitting in `0..=u32::MAX`.
-    #[must_use]
-    pub fn as_u32(&self) -> Option<u32> {
-        match self {
-            Self::U8(v) => Some(u32::from(*v)),
-            Self::U16(v) => Some(u32::from(*v)),
-            Self::U32(v) => Some(*v),
-            Self::U64(v) => u32::try_from(*v).ok(),
-            Self::I8(v) => u32::try_from(*v).ok(),
-            Self::I16(v) => u32::try_from(*v).ok(),
-            Self::I32(v) => u32::try_from(*v).ok(),
-            Self::I64(v) => u32::try_from(*v).ok(),
-            _ => None,
-        }
-    }
-
-    /// Get a `u64` if this value is a non-negative integer variant.
-    #[must_use]
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::U8(v) => Some(u64::from(*v)),
-            Self::U16(v) => Some(u64::from(*v)),
-            Self::U32(v) => Some(u64::from(*v)),
-            Self::U64(v) => Some(*v),
-            Self::I8(v) => u64::try_from(*v).ok(),
-            Self::I16(v) => u64::try_from(*v).ok(),
-            Self::I32(v) => u64::try_from(*v).ok(),
-            Self::I64(v) => u64::try_from(*v).ok(),
-            _ => None,
-        }
-    }
-
-    /// Get an `f64` if this value is a float or integer convertible without
-    /// precision loss (`I8`..`I32`, `U8`..`U32`, `F32`, `Double`).
-    #[must_use]
-    pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Double(v) => Some(*v),
-            Self::F32(v) => Some(f64::from(*v)),
-            Self::I8(v) => Some(f64::from(*v)),
-            Self::U8(v) => Some(f64::from(*v)),
-            Self::I16(v) => Some(f64::from(*v)),
-            Self::U16(v) => Some(f64::from(*v)),
-            Self::I32(v) => Some(f64::from(*v)),
-            Self::U32(v) => Some(f64::from(*v)),
-            _ => None,
-        }
-    }
-
-    /// Get a `bool` if this value is [`GraphValue::Bool`].
-    #[must_use]
-    pub fn as_bool(&self) -> Option<bool> {
-        if let Self::Bool(v) = self {
-            Some(*v)
-        } else {
-            None
-        }
-    }
-
-    /// Access elements if this value is [`GraphValue::List`].
-    #[must_use]
-    pub fn as_list(&self) -> Option<&[GraphValue]> {
-        if let Self::List(items) = self {
-            Some(items.as_slice())
-        } else {
-            None
-        }
-    }
-
-    /// Access entries if this value is [`GraphValue::Dict`].
-    #[must_use]
-    pub fn as_dict(&self) -> Option<&[(GraphValue, GraphValue)]> {
-        if let Self::Dict(entries) = self {
-            Some(entries.as_slice())
-        } else {
-            None
-        }
-    }
 }
 
 impl From<NodeId> for GraphValue {
     fn from(id: NodeId) -> Self {
         Self::Ref(id)
-    }
-}
-
-impl From<&str> for GraphValue {
-    fn from(v: &str) -> Self {
-        Self::String(v.to_owned())
-    }
-}
-
-impl From<String> for GraphValue {
-    fn from(v: String) -> Self {
-        Self::String(v)
-    }
-}
-
-impl From<bool> for GraphValue {
-    fn from(v: bool) -> Self {
-        Self::Bool(v)
-    }
-}
-
-impl From<i8> for GraphValue {
-    fn from(v: i8) -> Self {
-        Self::I8(v)
-    }
-}
-
-impl From<i16> for GraphValue {
-    fn from(v: i16) -> Self {
-        Self::I16(v)
-    }
-}
-
-impl From<i32> for GraphValue {
-    fn from(v: i32) -> Self {
-        Self::I32(v)
-    }
-}
-
-impl From<i64> for GraphValue {
-    fn from(v: i64) -> Self {
-        Self::I64(v)
-    }
-}
-
-impl From<u8> for GraphValue {
-    fn from(v: u8) -> Self {
-        Self::U8(v)
-    }
-}
-
-impl From<u16> for GraphValue {
-    fn from(v: u16) -> Self {
-        Self::U16(v)
-    }
-}
-
-impl From<u32> for GraphValue {
-    fn from(v: u32) -> Self {
-        Self::U32(v)
-    }
-}
-
-impl From<u64> for GraphValue {
-    fn from(v: u64) -> Self {
-        Self::U64(v)
-    }
-}
-
-impl From<f32> for GraphValue {
-    fn from(v: f32) -> Self {
-        Self::F32(v)
-    }
-}
-
-impl From<f64> for GraphValue {
-    fn from(v: f64) -> Self {
-        Self::Double(v)
-    }
-}
-
-impl From<char> for GraphValue {
-    fn from(v: char) -> Self {
-        Self::Char(v)
-    }
-}
-
-impl From<Vec<u8>> for GraphValue {
-    fn from(v: Vec<u8>) -> Self {
-        Self::Bytes(v)
-    }
-}
-
-impl From<&[u8]> for GraphValue {
-    fn from(v: &[u8]) -> Self {
-        Self::Bytes(v.to_vec())
-    }
-}
-
-impl From<Uuid> for GraphValue {
-    fn from(v: Uuid) -> Self {
-        Self::Guid(v)
-    }
-}
-
-impl From<Vec<GraphValue>> for GraphValue {
-    fn from(v: Vec<GraphValue>) -> Self {
-        Self::List(v)
     }
 }
 
@@ -1429,28 +1098,25 @@ fn insert_graph_property(
     Ok(())
 }
 
+impl super::decode::TypeNameRefState for GraphDecoderState {
+    fn type_names(&self) -> &HashMap<String, Vec<String>> {
+        &self.type_names
+    }
+    fn charge_type_names(&mut self, weight: u64) -> Result<()> {
+        self.charge_names(weight)
+    }
+    fn charge_decoded_size(&mut self, bytes: u64) -> Result<()> {
+        self.charge_size(bytes)
+    }
+}
+
 #[inline(never)]
 fn apply_graph_type_names_ref(
     obj: &mut GraphObject,
     rid: Option<String>,
     state: &mut GraphDecoderState,
 ) -> Result<()> {
-    let Some(rid) = rid else {
-        return Ok(());
-    };
-    let Some((weight, size)) = state
-        .type_names
-        .get(&rid)
-        .map(|names| (type_names_weight(names), type_names_size(names)))
-    else {
-        return Ok(());
-    };
-    state.charge_names(weight)?;
-    state.charge_size(size)?;
-    if let Some(names) = state.type_names.get(&rid) {
-        obj.type_names.clone_from(names);
-    }
-    Ok(())
+    super::decode::apply_type_names_ref_into(&mut obj.type_names, rid.as_deref(), state)
 }
 
 fn parse_graph_element(

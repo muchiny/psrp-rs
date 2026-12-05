@@ -419,13 +419,7 @@ impl Pipeline {
             pid,
             rpid,
             input_closed: self.no_input,
-            budget,
-            pending_events: VecDeque::new(),
-            first_error_descriptions: Vec::new(),
-            total_error_count: 0,
-            cancel_signalled: false,
-            finished: false,
-            state: PipelineState::Running,
+            events: PipelineEventState::new(budget),
         })
     }
 
@@ -518,12 +512,11 @@ impl Pipeline {
 /// alive at a time. Drop the handle without calling `collect` (or draining
 /// `next_event` to `None`) to abort locally (the server will still process
 /// the pipeline, but the handle won't drain its output).
-pub struct PipelineHandle<'p, T: PsrpTransport> {
-    pool: &'p mut RunspacePool<T>,
-    pid: Uuid,
-    rpid: Uuid,
-    input_closed: bool,
-    budget: DecodeBudget,
+/// Shared per-pipeline event accumulation, decode-budget tracking, and
+/// terminal-state transition logic used by both [`PipelineHandle`] and
+/// [`ConcurrentPipelineHandle`](crate::ConcurrentPipelineHandle).
+pub(crate) struct PipelineEventState {
+    pub(crate) budget: DecodeBudget,
     /// Events decoded from a single PSRP message that carried multiple CLIXML
     /// values, drained in FIFO order before reading again from the transport.
     pending_events: VecDeque<PipelineEvent>,
@@ -533,11 +526,135 @@ pub struct PipelineHandle<'p, T: PsrpTransport> {
     /// Total count of error values observed on the error stream.
     total_error_count: usize,
     /// Set once a stop signal was sent due to caller cancellation.
-    cancel_signalled: bool,
+    pub(crate) cancel_signalled: bool,
     /// Set once a terminal state or terminal error has ended the pipeline.
-    finished: bool,
+    pub(crate) finished: bool,
     /// Latest known pipeline state.
-    state: PipelineState,
+    pub(crate) state: PipelineState,
+}
+
+impl PipelineEventState {
+    pub(crate) fn new(budget: DecodeBudget) -> Self {
+        Self {
+            budget,
+            pending_events: VecDeque::new(),
+            first_error_descriptions: Vec::new(),
+            total_error_count: 0,
+            cancel_signalled: false,
+            finished: false,
+            state: PipelineState::Running,
+        }
+    }
+
+    pub(crate) fn mark_cancel_signalled(&mut self) {
+        self.cancel_signalled = true;
+        self.pending_events.clear();
+    }
+
+    pub(crate) fn pop_pending(&mut self) -> Option<PipelineEvent> {
+        if self.cancel_signalled {
+            None
+        } else {
+            self.pending_events.pop_front()
+        }
+    }
+
+    pub(crate) fn initial_result(&self) -> PipelineResult {
+        PipelineResult {
+            state: self.state,
+            ..PipelineResult::default()
+        }
+    }
+
+    /// Apply one decoded pipeline message to this state and return either the
+    /// next [`PipelineEvent`] to yield (`Ok(Some(_))`), `Ok(None)` when the
+    /// caller should keep reading, or a terminal error (`Failed` / `Stopped` /
+    /// `Cancelled`).
+    pub(crate) fn apply_decoded(
+        &mut self,
+        decoded: DecodedMessage,
+        state_data: &str,
+    ) -> Result<Option<PipelineEvent>> {
+        match decoded {
+            DecodedMessage::State(state) => {
+                self.state = state;
+                match state {
+                    PipelineState::Failed => {
+                        self.finished = true;
+                        Err(PsrpError::PipelineFailed(
+                            self.build_failure_message(state_data),
+                        ))
+                    }
+                    PipelineState::Stopped if self.cancel_signalled => {
+                        self.finished = true;
+                        Err(PsrpError::Cancelled)
+                    }
+                    PipelineState::Stopped => {
+                        self.finished = true;
+                        Err(PsrpError::Stopped)
+                    }
+                    state if state.is_terminal() => {
+                        self.finished = true;
+                        if self.cancel_signalled {
+                            Err(PsrpError::Cancelled)
+                        } else {
+                            Ok(Some(PipelineEvent::State(state)))
+                        }
+                    }
+                    state => {
+                        if self.cancel_signalled {
+                            Ok(None)
+                        } else {
+                            Ok(Some(PipelineEvent::State(state)))
+                        }
+                    }
+                }
+            }
+            DecodedMessage::Events(events) => {
+                for event in &events {
+                    if let PipelineEvent::Error(v) = event {
+                        self.record_error(v);
+                    }
+                }
+                if !self.cancel_signalled {
+                    self.pending_events.extend(events);
+                    return Ok(self.pending_events.pop_front());
+                }
+                Ok(None)
+            }
+            DecodedMessage::Ignored => Ok(None),
+        }
+    }
+
+    fn record_error(&mut self, value: &PsValue) {
+        if self.first_error_descriptions.len() < MAX_DESCRIBED_ERRORS {
+            self.first_error_descriptions.push(escape_remote_text(
+                error_text(value).trim(),
+                MAX_SERVER_MESSAGE_CHARS,
+            ));
+        }
+        self.total_error_count = self.total_error_count.saturating_add(1);
+    }
+
+    fn build_failure_message(&self, state_data: &str) -> String {
+        let more = self
+            .total_error_count
+            .saturating_sub(self.first_error_descriptions.len());
+        failure_message_from_parts(
+            state_data,
+            self.first_error_descriptions.clone(),
+            more,
+            &self.budget,
+        )
+    }
+}
+
+pub struct PipelineHandle<'p, T: PsrpTransport> {
+    pool: &'p mut RunspacePool<T>,
+    pid: Uuid,
+    rpid: Uuid,
+    input_closed: bool,
+    events: PipelineEventState,
 }
 
 impl<T: PsrpTransport> std::fmt::Debug for PipelineHandle<'_, T> {
@@ -546,8 +663,8 @@ impl<T: PsrpTransport> std::fmt::Debug for PipelineHandle<'_, T> {
             .field("pid", &self.pid)
             .field("rpid", &self.rpid)
             .field("input_closed", &self.input_closed)
-            .field("state", &self.state)
-            .field("finished", &self.finished)
+            .field("state", &self.events.state)
+            .field("finished", &self.events.finished)
             .finish()
     }
 }
@@ -678,41 +795,37 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
         &mut self,
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<Option<PipelineEvent>> {
-        if self.finished {
+        if self.events.finished {
             return Ok(None);
         }
 
         loop {
             // If the caller asked to cancel, fire a stop signal (once) then
             // keep draining until the server confirms `Stopped`.
-            if !self.cancel_signalled
+            if !self.events.cancel_signalled
                 && cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
             {
                 if let Err(e) = self.pool.signal_transport_stop().await {
-                    self.finished = true;
+                    self.events.finished = true;
                     return Err(e);
                 }
-                self.cancel_signalled = true;
-                self.pending_events.clear();
+                self.events.mark_cancel_signalled();
             }
 
-            if !self.cancel_signalled
-                && let Some(event) = self.pending_events.pop_front()
-            {
+            if let Some(event) = self.events.pop_pending() {
                 return Ok(Some(event));
             }
 
             let received = match cancel {
-                Some(token) if !self.cancel_signalled => {
+                Some(token) if !self.events.cancel_signalled => {
                     tokio::select! {
                         biased;
                         () = token.cancelled() => {
                             if let Err(e) = self.pool.signal_transport_stop().await {
-                                self.finished = true;
+                                self.events.finished = true;
                                 return Err(e);
                             }
-                            self.cancel_signalled = true;
-                            self.pending_events.clear();
+                            self.events.mark_cancel_signalled();
                             continue;
                         }
                         msg = self.pool.next_message() => msg,
@@ -725,13 +838,13 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
                 Ok(msg) => msg,
                 // The transport saw the command disappear after the
                 // stop signal (WinRM): that is the end of the stop.
-                Err(PsrpError::Stopped) if self.cancel_signalled => {
-                    self.finished = true;
+                Err(PsrpError::Stopped) if self.events.cancel_signalled => {
+                    self.events.finished = true;
                     return Err(PsrpError::Cancelled);
                 }
                 Err(e) => {
-                    stop_abandoned_pipeline(self.pool, self.cancel_signalled).await;
-                    self.finished = true;
+                    stop_abandoned_pipeline(self.pool, self.events.cancel_signalled).await;
+                    self.events.finished = true;
                     return Err(e);
                 }
             };
@@ -752,62 +865,21 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
                 continue;
             }
 
-            let decoded =
-                match decode_pipeline_message(&msg, &mut self.budget, self.cancel_signalled) {
-                    Ok(decoded) => decoded,
-                    Err(e) => {
-                        stop_abandoned_pipeline(self.pool, self.cancel_signalled).await;
-                        self.finished = true;
-                        return Err(e);
-                    }
-                };
+            let decoded = match decode_pipeline_message(
+                &msg,
+                &mut self.events.budget,
+                self.events.cancel_signalled,
+            ) {
+                Ok(decoded) => decoded,
+                Err(e) => {
+                    stop_abandoned_pipeline(self.pool, self.events.cancel_signalled).await;
+                    self.events.finished = true;
+                    return Err(e);
+                }
+            };
 
-            match decoded {
-                DecodedMessage::State(state) => {
-                    self.state = state;
-                    match state {
-                        PipelineState::Failed => {
-                            self.finished = true;
-                            return Err(PsrpError::PipelineFailed(
-                                self.build_failure_message(&msg.data),
-                            ));
-                        }
-                        PipelineState::Stopped if self.cancel_signalled => {
-                            self.finished = true;
-                            return Err(PsrpError::Cancelled);
-                        }
-                        PipelineState::Stopped => {
-                            self.finished = true;
-                            return Err(PsrpError::Stopped);
-                        }
-                        state if state.is_terminal() => {
-                            self.finished = true;
-                            if self.cancel_signalled {
-                                return Err(PsrpError::Cancelled);
-                            }
-                            return Ok(Some(PipelineEvent::State(state)));
-                        }
-                        state => {
-                            if !self.cancel_signalled {
-                                return Ok(Some(PipelineEvent::State(state)));
-                            }
-                        }
-                    }
-                }
-                DecodedMessage::Events(events) => {
-                    for event in &events {
-                        if let PipelineEvent::Error(v) = event {
-                            self.record_error(v);
-                        }
-                    }
-                    if !self.cancel_signalled {
-                        self.pending_events.extend(events);
-                        if let Some(event) = self.pending_events.pop_front() {
-                            return Ok(Some(event));
-                        }
-                    }
-                }
-                DecodedMessage::Ignored => {}
+            if let Some(event) = self.events.apply_decoded(decoded, &msg.data)? {
+                return Ok(Some(event));
             }
         }
     }
@@ -817,36 +889,11 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
         mut self,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<PipelineResult> {
-        let mut result = PipelineResult {
-            state: self.state,
-            ..PipelineResult::default()
-        };
+        let mut result = self.events.initial_result();
         while let Some(event) = self.next_event_with_cancel(&cancel).await? {
             file_event(event, &mut result);
         }
         Ok(result)
-    }
-
-    fn record_error(&mut self, value: &PsValue) {
-        if self.first_error_descriptions.len() < MAX_DESCRIBED_ERRORS {
-            self.first_error_descriptions.push(escape_remote_text(
-                error_text(value).trim(),
-                MAX_SERVER_MESSAGE_CHARS,
-            ));
-        }
-        self.total_error_count = self.total_error_count.saturating_add(1);
-    }
-
-    fn build_failure_message(&self, state_data: &str) -> String {
-        let more = self
-            .total_error_count
-            .saturating_sub(self.first_error_descriptions.len());
-        failure_message_from_parts(
-            state_data,
-            self.first_error_descriptions.clone(),
-            more,
-            &self.budget,
-        )
     }
 }
 

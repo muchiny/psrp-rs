@@ -689,27 +689,59 @@ fn insert_property(
 /// stored once and named by thousands of empty objects used to cost the
 /// product of the two, with nothing counted (45 KiB of XML for two million
 /// strings).
-fn apply_type_names_ref(
-    obj: &mut PsObject,
-    rid: Option<String>,
-    state: &mut DecoderState,
+/// Budget-tracking hooks shared by the tree and graph CLIXML decoders when
+/// resolving `<TNRef RefId="…"/>`.
+pub(crate) trait TypeNameRefState {
+    fn type_names(&self) -> &HashMap<String, Vec<String>>;
+    fn charge_type_names(&mut self, weight: u64) -> Result<()>;
+    fn charge_decoded_size(&mut self, bytes: u64) -> Result<()>;
+}
+
+impl TypeNameRefState for DecoderState {
+    fn type_names(&self) -> &HashMap<String, Vec<String>> {
+        &self.type_names
+    }
+    fn charge_type_names(&mut self, weight: u64) -> Result<()> {
+        self.charge_names(weight)
+    }
+    fn charge_decoded_size(&mut self, bytes: u64) -> Result<()> {
+        self.charge_size(bytes)
+    }
+}
+
+/// Shared `<TNRef>` lookup + pre-copy budget charging used by both the
+/// tree decoder and the graph decoder.
+pub(crate) fn apply_type_names_ref_into<S: TypeNameRefState>(
+    target: &mut Vec<String>,
+    rid: Option<&str>,
+    state: &mut S,
 ) -> Result<()> {
     let Some(rid) = rid else {
         return Ok(());
     };
     let Some((weight, size)) = state
-        .type_names
-        .get(&rid)
+        .type_names()
+        .get(rid)
         .map(|names| (type_names_weight(names), type_names_size(names)))
     else {
         return Ok(());
     };
-    state.charge_names(weight)?;
-    state.charge_size(size)?;
-    if let Some(names) = state.type_names.get(&rid) {
-        obj.type_names.clone_from(names);
+    state.charge_type_names(weight)?;
+    state.charge_decoded_size(size)?;
+    if let Some(names) = state.type_names().get(rid) {
+        target.clone_from(names);
     }
     Ok(())
+}
+
+/// Apply a `<TNRef RefId="…"/>` to `obj`, charging both the name budget
+/// and the decoded-size budget before copying the cached list.
+fn apply_type_names_ref(
+    obj: &mut PsObject,
+    rid: Option<String>,
+    state: &mut DecoderState,
+) -> Result<()> {
+    apply_type_names_ref_into(&mut obj.type_names, rid.as_deref(), state)
 }
 
 fn parse_int<T>(reader: &mut Reader<&[u8]>, closing: &str, max_bytes: u64) -> Result<T>
