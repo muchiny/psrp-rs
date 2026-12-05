@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::clixml::decode::{DecodeBudget, parse_clixml_transient};
 use crate::clixml::{PsObject, PsValue, to_clixml};
 use crate::error::{MAX_SERVER_MESSAGE_CHARS, PsrpError, Result, escape_remote_text};
+use crate::host::HostInfo;
 use crate::message::{MessageType, PsrpMessage};
 use crate::records::{ErrorRecord, FromPsObject};
 
@@ -86,6 +87,7 @@ pub struct RunspacePoolStateMachine {
     rpid: Uuid,
     min_runspaces: i32,
     max_runspaces: i32,
+    host_info: HostInfo,
 }
 
 impl RunspacePoolStateMachine {
@@ -101,7 +103,24 @@ impl RunspacePoolStateMachine {
             rpid,
             min_runspaces,
             max_runspaces,
+            host_info: HostInfo::null(),
         })
+    }
+
+    /// Attach a [`HostInfo`] to advertise in `InitRunspacePool`
+    /// (MS-PSRP §2.2.3.14).
+    ///
+    /// Defaults to [`HostInfo::null`] when not set.
+    #[must_use]
+    pub fn with_host_info(mut self, host_info: HostInfo) -> Self {
+        self.host_info = host_info;
+        self
+    }
+
+    /// Configured [`HostInfo`] advertised in `InitRunspacePool`.
+    #[must_use]
+    pub fn host_info(&self) -> &HostInfo {
+        &self.host_info
     }
 
     /// Current lifecycle state.
@@ -146,7 +165,6 @@ impl RunspacePoolStateMachine {
         if self.state != RunspacePoolState::BeforeOpen {
             return Vec::new();
         }
-        self.state = RunspacePoolState::Opening;
         let actions = vec![
             Action::SendMessage {
                 message_type: MessageType::SessionCapability,
@@ -154,22 +172,28 @@ impl RunspacePoolStateMachine {
             },
             Action::SendMessage {
                 message_type: MessageType::InitRunspacePool,
-                body: init_runspace_pool_xml(self.min_runspaces, self.max_runspaces),
+                body: init_runspace_pool_xml_with_host_info(
+                    self.min_runspaces,
+                    self.max_runspaces,
+                    &self.host_info,
+                ),
             },
         ];
         self.state = RunspacePoolState::NegotiationSent;
         actions
     }
 
-    /// Produce the actions required to **reconnect** to a previously
-    /// disconnected runspace pool.
+    /// Transition a resumable runspace pool back to `Opened` after an
+    /// existing-client transport reconnect.
     ///
-    /// PSRP §3.1.4.1 — the client sends a `ConnectRunspacePool` (`0x0002_100B`)
-    /// message and the server responds with the current pool state. We
-    /// re-emit the `SessionCapability` first to renegotiate protocol
-    /// versions.
+    /// Over WS-Management, reconnecting with the original `SessionId` resumes
+    /// the server-side shell while leaving the runspace pool in `Opened`
+    /// state, so the server expects no PSRP handshake and emits no new state.
+    /// This method therefore returns no actions and moves a `BeforeOpen` or
+    /// `Disconnected` machine straight to `Opened`.
     ///
-    /// Like [`open`](Self::open), a terminal machine refuses.
+    /// Like [`open`](Self::open), a terminal or non-resumable machine refuses
+    /// and stays in its current state.
     pub fn connect(&mut self) -> Vec<Action> {
         if self.is_terminal() {
             return Vec::new();
@@ -278,22 +302,24 @@ impl RunspacePoolStateMachine {
         )
     }
 
-    /// Produce the actions required to close the pool.
+    /// Transition the pool to `Closing` so the transport can tear down the
+    /// remote shell.
     ///
-    /// Like [`open`](Self::open), a terminal machine refuses: it returns no
-    /// actions and stays where it is. Moving it to `Closing`, which is not
-    /// terminal, would let a later `open` restart the handshake and
-    /// resurrect the pool. PowerShell's `RemoteRunspacePoolInternal.BeginClose`
+    /// MS-PSRP defines no `CloseRunspacePool` message (`0x0002_100E` does not
+    /// exist in MS-PSRP §2.2.1): closing a pool is performed at the transport
+    /// layer (`close_shell()`, e.g. WS-Man `Delete` or OutOfProc `<Close>`).
+    /// This therefore returns no PSRP actions.
+    ///
+    /// Like [`open`](Self::open), a terminal machine refuses and stays where
+    /// it is: moving it to `Closing`, which is not terminal, would lose its
+    /// terminal status. PowerShell's `RemoteRunspacePoolInternal.BeginClose`
     /// likewise skips closing a `Closed` or `Broken` pool.
     pub fn close(&mut self) -> Vec<Action> {
         if self.is_terminal() {
             return Vec::new();
         }
         self.state = RunspacePoolState::Closing;
-        vec![Action::SendMessage {
-            message_type: MessageType::CloseRunspacePool,
-            body: "<Obj RefId=\"0\"><MS/></Obj>".into(),
-        }]
+        Vec::new()
     }
 
     /// Mark the machine as fully closed (after the transport has torn down).
@@ -357,7 +383,16 @@ pub(crate) fn session_capability_xml() -> String {
     to_clixml(&obj)
 }
 
+#[cfg(test)]
 pub(crate) fn init_runspace_pool_xml(min: i32, max: i32) -> String {
+    init_runspace_pool_xml_with_host_info(min, max, &HostInfo::null())
+}
+
+pub(crate) fn init_runspace_pool_xml_with_host_info(
+    min: i32,
+    max: i32,
+    host_info: &HostInfo,
+) -> String {
     // PSRP §2.2.2.2 — InitRunspacePool requires the following member set:
     //   MinRunspaces (I32), MaxRunspaces (I32),
     //   PSThreadOptions (enum), ApartmentState (enum),
@@ -366,7 +401,7 @@ pub(crate) fn init_runspace_pool_xml(min: i32, max: i32) -> String {
     // Strict server-side deserialisers reject messages that omit any
     // of these. We emit each enum with its full .NET type hierarchy via
     // `crate::clixml::encode::ps_enum`.
-    use crate::clixml::encode::{ps_enum, ps_host_info_null};
+    use crate::clixml::encode::{ps_enum, ps_host_info};
 
     let obj = PsValue::Object(
         PsObject::new()
@@ -388,7 +423,7 @@ pub(crate) fn init_runspace_pool_xml(min: i32, max: i32) -> String {
                     2,
                 ),
             )
-            .with("HostInfo", ps_host_info_null())
+            .with("HostInfo", ps_host_info(host_info))
             .with("ApplicationArguments", PsValue::Null),
     );
     to_clixml(&obj)
@@ -656,10 +691,10 @@ mod tests {
     }
 
     #[test]
-    fn close_produces_action_and_mark_closed() {
+    fn close_transitions_to_closing_without_psrp_message_and_mark_closed() {
         let mut m = RunspacePoolStateMachine::new(Uuid::nil(), 1, 1).unwrap();
         let actions = m.close();
-        assert_eq!(actions.len(), 1);
+        assert!(actions.is_empty());
         assert_eq!(m.state(), RunspacePoolState::Closing);
         m.mark_closed();
         assert_eq!(m.state(), RunspacePoolState::Closed);
@@ -872,7 +907,7 @@ mod tests {
         let mut m = RunspacePoolStateMachine::new(Uuid::nil(), 1, 1).unwrap();
         let _ = m.open();
         m.on_message(&state_msg(RunspacePoolState::Opened)).unwrap();
-        assert!(!m.close().is_empty());
+        assert!(m.close().is_empty());
         assert_eq!(m.state(), RunspacePoolState::Closing);
 
         assert!(m.open().is_empty());
@@ -932,5 +967,29 @@ mod tests {
             RunspacePoolState::Closed,
             RunspacePoolState::Broken
         ));
+    }
+
+    #[test]
+    fn open_with_interactive_host_info_emits_host_default_data() {
+        let mut m = RunspacePoolStateMachine::new(Uuid::nil(), 1, 1)
+            .unwrap()
+            .with_host_info(HostInfo::interactive());
+        assert!(!m.host_info().is_null());
+        let actions = m.open();
+        assert_eq!(actions.len(), 2);
+        let Action::SendMessage { message_type, body } = &actions[1];
+        assert_eq!(*message_type, MessageType::InitRunspacePool);
+        assert!(body.contains("<B N=\"_isHostNull\">false</B>"), "{body}");
+        assert!(body.contains("N=\"_hostDefaultData\""), "{body}");
+    }
+
+    #[test]
+    fn open_with_default_host_info_keeps_null_host() {
+        let mut m = RunspacePoolStateMachine::new(Uuid::nil(), 1, 1).unwrap();
+        assert!(m.host_info().is_null());
+        let actions = m.open();
+        let Action::SendMessage { body, .. } = &actions[1];
+        assert!(body.contains("<B N=\"_isHostNull\">true</B>"), "{body}");
+        assert!(!body.contains("_hostDefaultData"), "{body}");
     }
 }

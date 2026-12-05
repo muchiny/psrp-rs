@@ -38,9 +38,9 @@
 use aes::Aes256;
 use aes::cipher::Array;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
-use rand::RngCore;
+use rand::Rng as _;
 use rsa::traits::PublicKeyParts;
-use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Encrypt, PrivateKey, PublicKey};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{PsrpError, Result};
@@ -68,7 +68,7 @@ const SECURE_STRING_IV: [u8; 16] = [0; 16];
 
 /// Client-side RSA key used for PSRP session-key negotiation.
 pub struct ClientSessionKey {
-    private: RsaPrivateKey,
+    private: PrivateKey,
 }
 
 impl std::fmt::Debug for ClientSessionKey {
@@ -82,8 +82,8 @@ impl std::fmt::Debug for ClientSessionKey {
 impl ClientSessionKey {
     /// Generate a fresh 2048-bit RSA keypair.
     pub fn generate() -> Result<Self> {
-        let mut rng = rand::thread_rng();
-        let private = RsaPrivateKey::new(&mut rng, 2048)
+        let mut rng = rand::rng();
+        let private = PrivateKey::new(&mut rng, 2048)
             .map_err(|e| PsrpError::protocol(format!("RSA keygen: {e}")))?;
         Ok(Self { private })
     }
@@ -110,7 +110,7 @@ impl ClientSessionKey {
     /// ```
     #[must_use]
     pub fn public_blob(&self) -> Vec<u8> {
-        let public = RsaPublicKey::from(&self.private);
+        let public = PublicKey::from(&self.private);
         let mut blob = Vec::with_capacity(8 + 12 + 256);
         // BLOBHEADER
         blob.push(0x06);
@@ -121,15 +121,15 @@ impl ClientSessionKey {
         // RSAPUBKEY
         blob.extend_from_slice(b"RSA1");
         blob.extend_from_slice(&2048u32.to_le_bytes());
-        let e_bytes = public.e().to_bytes_le();
+        let e_bytes = public.e().to_le_bytes();
         let mut exp = [0u8; 4];
         // Little-endian, truncated to 4 bytes (the zip stops at the shorter).
-        for (dst, src) in exp.iter_mut().zip(&e_bytes) {
+        for (dst, src) in exp.iter_mut().zip(e_bytes.as_ref()) {
             *dst = *src;
         }
         blob.extend_from_slice(&exp);
         // Force modulus to exactly 256 bytes (little-endian).
-        let mut modulus = public.n().to_bytes_le();
+        let mut modulus = public.n().to_le_bytes().into_vec();
         if modulus.len() > 256 {
             modulus.truncate(256);
         } else {
@@ -175,6 +175,13 @@ impl ClientSessionKey {
     /// the `PUBLIC_KEY` message using RSAES-PKCS1-v1_5 (RFC 8017 7.2).
     /// CryptoAPI writes that ciphertext little-endian, so it is reversed
     /// before decryption.
+    ///
+    /// Decryption uses PKCS#1 v1.5 implicit rejection
+    /// (`draft-irtf-cfrg-rsa-guidance-10` §7.2): bad padding on an in-range
+    /// 256-byte ciphertext yields a deterministic synthetic plaintext whose
+    /// length is uniform in `0..=245`, so it either fails with the same
+    /// generic unwrap error as a wrong-length key or returns a deterministic
+    /// synthetic 32-byte key that will not match the server's key.
     pub fn decrypt_session_key(&self, blob: &[u8]) -> Result<[u8; 32]> {
         let ciphertext = blob
             .strip_prefix(&SESSION_KEY_BLOB_HEADER)
@@ -189,7 +196,7 @@ impl ClientSessionKey {
         big_endian.reverse();
         let mut decrypted = self
             .private
-            .decrypt_blinded(&mut rand::thread_rng(), Pkcs1v15Encrypt, &big_endian)
+            .decrypt_blinded(&mut rand::rng(), Pkcs1v15Encrypt, &big_endian)
             // One fixed message for every post-RSA failure: a bad padding
             // and a wrong plaintext length must not be told apart (the
             // Bleichenbacher oracle), so neither the cause nor the length
@@ -234,7 +241,7 @@ impl SessionKey {
     #[must_use]
     pub fn random() -> Self {
         let mut key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut key);
+        rand::rng().fill_bytes(&mut key);
         Self { key }
     }
 
@@ -361,7 +368,7 @@ impl SessionKey {
 /// What a PSRP server does with a `PUBLIC_KEY` message, for the tests.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use rsa::{BigUint, Pkcs1v15Encrypt, RsaPublicKey};
+    use rsa::{BoxedUint, Pkcs1v15Encrypt, PublicKey};
 
     use super::SESSION_KEY_BLOB_HEADER;
 
@@ -372,10 +379,10 @@ pub(crate) mod test_support {
     pub(crate) fn server_wrap_raw(public_blob: &[u8], key: &[u8]) -> Vec<u8> {
         assert_eq!(public_blob.len(), 8 + 12 + 256, "not a PUBLICKEYBLOB");
         let e = u32::from_le_bytes(public_blob[16..20].try_into().unwrap());
-        let n = BigUint::from_bytes_le(&public_blob[20..]);
-        let public = RsaPublicKey::new(n, BigUint::from(e)).unwrap();
+        let n = BoxedUint::from_le_slice(&public_blob[20..], 2048).unwrap();
+        let public = PublicKey::new(n, BoxedUint::from(e)).unwrap();
         let mut ct = public
-            .encrypt(&mut rand::thread_rng(), Pkcs1v15Encrypt, key)
+            .encrypt(&mut rand::rng(), Pkcs1v15Encrypt, key)
             .unwrap();
         ct.reverse();
         let mut out = SESSION_KEY_BLOB_HEADER.to_vec();
@@ -632,8 +639,8 @@ mod tests {
         );
         assert!(b64.starts_with("BgIAAACkAABSU0ExAAgAAAEAAQ"), "{b64}");
         // The modulus is the key's own, little-endian.
-        let public = RsaPublicKey::from(&k.private);
-        let mut n = public.n().to_bytes_le();
+        let public = PublicKey::from(&k.private);
+        let mut n = public.n().to_le_bytes().into_vec();
         n.resize(256, 0);
         assert_eq!(&blob[20..], n.as_slice());
     }
@@ -674,7 +681,7 @@ mod tests {
         let client = ClientSessionKey::generate().unwrap();
         let aes = {
             let mut k = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut k);
+            rand::rng().fill_bytes(&mut k);
             k
         };
         let blob = test_support::server_wrap_session_key(&client.public_blob(), &aes);
@@ -712,21 +719,43 @@ mod tests {
                 "header byte {i} not checked"
             );
         }
-        // Ciphertext in the wrong byte order does not unwrap.
-        let mut swapped = good.clone();
-        swapped[12..].reverse();
-        assert!(client.decrypt_session_key(&swapped).is_err());
         // A key of the wrong size is refused even if the padding is valid.
         let short = test_support::server_wrap_raw(&client.public_blob(), &[1u8; 16]);
         let wrong_len = client.decrypt_session_key(&short).unwrap_err().to_string();
-        // A padding failure (wrong byte order) and a wrong plaintext length
-        // must be indistinguishable: no Bleichenbacher-style oracle.
-        let bad_padding = client
-            .decrypt_session_key(&swapped)
+        // An out-of-range RSA representative (2^2048 - 1 > n for every
+        // 2048-bit modulus) deterministically fails inside RSA decryption and
+        // must produce the exact same error text as a wrong plaintext length
+        // (no Bleichenbacher-style oracle).
+        let mut out_of_range = SESSION_KEY_BLOB_HEADER.to_vec();
+        out_of_range.extend_from_slice(&[0xFFu8; SESSION_KEY_BLOCK_LEN]);
+        let rsa_err = client
+            .decrypt_session_key(&out_of_range)
             .unwrap_err()
             .to_string();
-        assert_eq!(wrong_len, bad_padding, "unwrap failures must be uniform");
+        assert_eq!(wrong_len, rsa_err, "unwrap failures must be uniform");
         assert!(!wrong_len.contains("16"), "length leaked: {wrong_len}");
+        // Ciphertext in the wrong byte order must never recover the key.
+        // Under rsa 0.10's PKCS#1 v1.5 implicit rejection
+        // (draft-irtf-cfrg-rsa-guidance-10 §7.2), an in-range ciphertext with
+        // invalid padding returns a deterministic synthetic plaintext of
+        // length AL ∈ 0..=245: when AL != 32 (245/246) or c >= n this returns
+        // the uniform unwrap error; when AL == 32 (1/246) it returns a
+        // deterministic synthetic 32-byte key that never matches `aes`.
+        let mut swapped = good.clone();
+        swapped[12..].reverse();
+        let first = client.decrypt_session_key(&swapped);
+        let second = client.decrypt_session_key(&swapped);
+        match (&first, &second) {
+            (Err(e1), Err(e2)) => {
+                assert_eq!(e1.to_string(), wrong_len, "unwrap failures must be uniform");
+                assert_eq!(e1.to_string(), e2.to_string());
+            }
+            (Ok(k1), Ok(k2)) => {
+                assert_eq!(k1, k2, "implicit rejection must be deterministic");
+                assert_ne!(*k1, aes, "wrong byte order must not recover the key");
+            }
+            _ => panic!("implicit rejection must be deterministic: {first:?} vs {second:?}"),
+        }
     }
 
     #[test]

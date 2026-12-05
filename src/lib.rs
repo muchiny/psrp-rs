@@ -19,9 +19,7 @@
 //! # Example
 //!
 //! ```no_run
-//! use psrp_rs::{
-//!     AuthMethod, RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials, WinrmPsrpTransport,
-//! };
+//! use psrp_rs::{AuthMethod, RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! // HTTPS on 5986 with the server certificate validated (the default).
@@ -35,15 +33,13 @@
 //!     WinrmCredentials::new("administrator", "Passw0rd!", ""),
 //! )?;
 //!
-//! let (rpid, creation) = RunspacePool::<WinrmPsrpTransport>::build_creation_fragments(1, 1)?;
-//! let transport = WinrmPsrpTransport::open(&client, "win-host.lab", &creation).await?;
-//! let mut pool = RunspacePool::open_from_transport(transport, rpid, 1, 1).await?;
+//! let mut pool = RunspacePool::open_winrm(&client, "win-host.lab").await?;
 //!
 //! let objects = pool
 //!     .run_script("Get-Process | Select-Object -First 5 Name, Id")
 //!     .await?;
 //! for obj in objects {
-//!     println!("{obj:?}");
+//!     println!("{obj}");
 //! }
 //!
 //! pool.close().await?;
@@ -53,21 +49,38 @@
 //!
 //! # Scope
 //!
-//! Covered: the fragment and CLIXML codecs, opening a pool, running scripts
-//! or [`Pipeline`]s with every standard stream collected, pipeline input
+//! Covered: the fragment and CLIXML codecs (both tree-based [`parse_clixml`] /
+//! [`to_clixml`] and opt-in `<Ref>`-preserving [`ClixmlGraph`] via
+//! [`parse_clixml_graph`] / [`to_clixml_graph`]), opening a pool
+//! ([`RunspacePool::open_winrm`], [`RunspacePoolBuilder`]), running scripts or
+//! [`Pipeline`]s sequentially or concurrently up to `max_runspaces` on one
+//! session ([`ConcurrentRunspacePool`], [`ConcurrentPipelineHandle`]), every
+//! standard stream collected or streamed in real time
+//! ([`PipelineHandle::next_event`], [`PipelineEvent`]), pipeline input
 //! streaming ([`Pipeline::with_input`], [`PipelineHandle::write_input`]),
-//! cancellation, disconnect and reconnect over WinRM
-//! ([`RunspacePool::disconnect`], [`DisconnectedPool::reconnect`]), the
-//! session-key exchange for `SecureString`, and a synchronous wrapper in the
-//! [`blocking`] module. An SSH transport sits behind the `ssh` feature.
+//! real PowerShell host callbacks ([`PsHost`], [`HostInfo`]), cancellation,
+//! disconnect and reconnect over WinRM ([`RunspacePool::disconnect`],
+//! [`DisconnectedPool::reconnect`]), the session-key exchange for
+//! `SecureString`, and synchronous wrappers in the [`blocking`] module
+//! ([`BlockingRunspacePool`]).
 //!
-//! Not there yet:
+//! # Cargo features
 //!
-//! - host calls against a real server: a [`PsHost`] is accepted, but the
-//!   pool still declares a null host, so PowerShell never calls it;
-//! - `<Ref>`-preserving CLIXML: the decoder resolves a `<Ref>` to a copy and
-//!   the encoder writes every object in full, so shared identity does not
-//!   survive a round trip.
+//! - **`ssh`** -- SSH transport (`pwsh -sshs`, PowerShell 7+) via `russh`
+//!   (password, private key, and SSH agent authentication).
+//! - **`serde`** -- `Serialize` / `Deserialize` derives on [`PsValue`],
+//!   [`PsObject`], [`ClixmlGraph`], [`GraphObject`], [`GraphValue`], and
+//!   [`NodeId`].
+//! - **`kerberos`** -- Opt-in Kerberos authentication over WinRM, forwarded
+//!   to `winrm-rs/kerberos` (`cross-krb5`, requires system Kerberos/GSS-API
+//!   development headers at build time and a valid ticket via `kinit`).
+//! - **`credssp`** -- Opt-in CredSSP double-hop delegation over WinRM,
+//!   forwarded to `winrm-rs/credssp` (links system OpenSSL via `openssl-sys`,
+//!   requires verified HTTPS, and delegates cleartext credentials — use only
+//!   toward trusted hosts).
+//!
+//! Default, `ssh`, and `serde` builds have no system C library dependencies
+//! (only transitive `ring`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
@@ -92,11 +105,13 @@
 
 pub mod blocking;
 pub mod clixml;
+pub mod concurrent;
 pub mod crypto;
 pub mod error;
 pub mod fragment;
 pub mod host;
 #[cfg(feature = "__internal")]
+#[doc(hidden)]
 pub mod internal;
 pub mod message;
 pub mod metadata;
@@ -112,22 +127,33 @@ pub mod ssh;
 pub use ssh::{SshAuth, SshConfig, SshPsrpTransport};
 pub mod transport;
 
-pub use clixml::{MAX_NESTING_DEPTH, PsObject, PsValue, RefIdAllocator, parse_clixml, to_clixml};
+pub use blocking::BlockingRunspacePool;
+pub use clixml::{
+    ClixmlGraph, GraphObject, GraphValue, MAX_NESTING_DEPTH, NodeId, PsObject, PsValue,
+    RefIdAllocator, parse_clixml, parse_clixml_graph, parse_clixml_graph_with_limit, ps_host_info,
+    to_clixml, to_clixml_graph,
+};
+pub use concurrent::{ConcurrentPipelineHandle, ConcurrentRunspacePool};
 pub use crypto::{ClientSessionKey, SessionKey};
 pub use error::{PsrpError, Result};
-pub use host::{BufferedHost, HostCallKind, HostMethodId, NoInteractionHost, PsHost};
+pub use host::{
+    BufferedHost, ConsoleColor, Coordinates, HostCallKind, HostDefaultData, HostInfo, HostMethodId,
+    NoInteractionHost, PsHost, Size,
+};
 pub use metadata::{CommandMetadata, CommandType, ParameterMetadata};
-pub use pipeline::{Argument, Command, Pipeline, PipelineHandle, PipelineResult, PipelineState};
+pub use pipeline::{
+    Argument, Command, Pipeline, PipelineEvent, PipelineHandle, PipelineResult, PipelineState,
+};
 pub use records::{
     ErrorCategoryInfo, ErrorRecord, ExceptionInfo, FromPsObject, InformationRecord, InvocationInfo,
     ProgressRecord, TraceRecord, WarningRecord,
 };
 pub use runspace::{
-    DisconnectedPool, PROTOCOL_VERSION, ReceiveLimits, RunspacePool, RunspacePoolState,
-    RunspacePoolStateMachine,
+    DisconnectedPool, PROTOCOL_VERSION, ReceiveLimits, RunspacePool, RunspacePoolBuilder,
+    RunspacePoolState, RunspacePoolStateMachine,
 };
 pub use shared::SharedRunspacePool;
-pub use transport::{PsrpTransport, WinrmPsrpTransport};
+pub use transport::{PsrpTransport, RecvChunk, WinrmPsrpTransport};
 
 // Re-export the `winrm-rs` types commonly needed by callers so they
 // don't have to depend on `winrm-rs` directly: the client, its

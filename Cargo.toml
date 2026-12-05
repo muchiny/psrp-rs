@@ -1,6 +1,6 @@
 [package]
 name = "psrp-rs"
-version = "5.0.0"
+version = "5.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -24,7 +24,11 @@ include = [
 
 # docs.rs builds with the default features unless told otherwise: without
 # this, `psrp_rs::ssh` and the serde impls are missing from the published
-# documentation. Not `all-features`: `__internal` is not part of the API.
+# documentation. Not `all-features`: `__internal` is not part of the API,
+# and `kerberos` / `credssp` require system C headers (`libkrb5-dev` /
+# `libssl-dev`) that are not guaranteed on docs.rs (and add no extra public
+# items in psrp-rs: `AuthMethod::Kerberos` and `AuthMethod::CredSsp` are
+# always re-exported).
 [package.metadata.docs.rs]
 features = ["ssh", "serde"]
 
@@ -54,21 +58,19 @@ quick-xml = "0.42"
 uuid = { version = "1", features = ["v4"] }
 indexmap = { version = "2" }
 async-trait = "0.1"
-# Held at 0.9, and `rand` at 0.8 with it (rsa 0.9 takes `rand_core` 0.6
-# generators). `rsa` 0.10.0 fixes RUSTSEC-2023-0071, but `russh` 0.65.1
-# requires `rsa = "=0.10.0-rc.18"` and Cargo keeps a single 0.10.x, so
-# `rsa = "0.10"` fails to resolve under `ssh`. Details in `deny.toml`.
-rsa = { version = "0.9", default-features = false }
-aes = "0.9"
-rand = "0.8"
+# `rsa` 0.10.0 fixes RUSTSEC-2023-0071 (Marvin attack); `pkcs1v15` is opt-in
+# in 0.10 and required by MS-PSRP 2.2.2.4 for session-key wrapping.
+# `rand` 0.10 matches `rsa` 0.10 (`rand_core` 0.10), `winrm-rs` 3.0 and `russh`.
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
+# `zeroize` wipes expanded AES-256 round keys on drop even in WinRM-only builds.
+aes = { version = "0.9", features = ["zeroize"] }
+rand = "0.10"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 serde = { version = "1", features = ["derive"], optional = true }
 # `ring` instead of the default `aws-lc-rs`: keeps `aws-lc-sys` out of the tree.
-# 0.65 for the client-side fixes against a hostile server: unbounded
-# EXT_INFO (GHSA-4p9f-7p9m-5vfg), a zero max packet size stalling the
-# channel (GHSA-fw5c-8223-6h42), nested host certificates exhausting the
-# stack (GHSA-3hm4-p7h4-rvwp).
-russh = { version = "0.65.0", default-features = false, features = ["ring", "rsa", "flate2"], optional = true }
+# 0.65.4 brings the client-side fixes against a hostile server (GHSA-4p9f-7p9m-5vfg,
+# GHSA-fw5c-8223-6h42, GHSA-3hm4-p7h4-rvwp) and moves `russh` to stable `rsa` 0.10.
+russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa", "flate2"], optional = true }
 hmac = { version = "0.13", optional = true }
 # HMAC-SHA1 for hashed `known_hosts` entries. Aliased because `sha1` was a
 # direct dependency on the 0.10 line until `rsa`'s `sha1` feature went away
@@ -83,10 +85,20 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
+[[example]]
+name = "ssh_basic"
+required-features = ["ssh"]
+
 [features]
 default = []
 ssh = ["dep:russh", "dep:hmac", "dep:sha1_hmac", "dep:secrecy"]
 serde = ["dep:serde", "uuid/serde", "indexmap/serde"]
+# Opt-in Kerberos authentication forwarded to `winrm-rs/kerberos`
+# (pulls `cross-krb5` and requires system Kerberos/GSS-API headers at build time).
+kerberos = ["winrm-rs/kerberos"]
+# Opt-in CredSSP double-hop delegation forwarded to `winrm-rs/credssp`
+# (pulls `openssl` and requires system OpenSSL headers at build time).
+credssp = ["winrm-rs/credssp"]
 # Internal-only. Re-exports crate internals needed by `fuzz/` targets
 # through the `internal` module. NOT part of the public API — any item
 # behind this feature may change or disappear without a SemVer bump.

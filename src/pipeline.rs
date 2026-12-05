@@ -1,5 +1,7 @@
 //! Pipeline builder and executor.
 
+use std::collections::VecDeque;
+
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -7,11 +9,12 @@ use crate::clixml::PsObject;
 use crate::clixml::PsValue;
 use crate::clixml::decode::{DecodeBudget, parse_clixml_transient, parse_clixml_within};
 use crate::error::{MAX_SERVER_MESSAGE_CHARS, PsrpError, Result, escape_remote_text};
+use crate::host::HostInfo;
 use crate::message::{MessageType, PsrpMessage};
 use crate::records::{
     ErrorRecord, FromPsObject, InformationRecord, ProgressRecord, TraceRecord, WarningRecord,
 };
-use crate::runspace::RunspacePool;
+use crate::runspace::{RunspacePool, RunspacePoolState};
 use crate::transport::PsrpTransport;
 
 impl PipelineResult {
@@ -83,6 +86,34 @@ pub struct PipelineResult {
     pub information: Vec<PsValue>,
     pub progress: Vec<PsValue>,
     pub state: PipelineState,
+}
+
+/// A single real-time event produced by a running pipeline.
+///
+/// Returned incrementally by [`PipelineHandle::next_event`] and
+/// [`PipelineHandle::next_event_with_cancel`]. Each PSRP stream has its own
+/// variant, and [`PipelineEvent::State`] reports server-driven
+/// [`PipelineState`] transitions (including terminal [`PipelineState::Completed`]
+/// and [`PipelineState::Disconnected`], after which the next call returns
+/// `Ok(None)`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PipelineEvent {
+    /// An object written to the pipeline's `Output` stream.
+    Output(PsValue),
+    /// A non-terminating error record from the `Error` stream.
+    Error(PsValue),
+    /// A warning record from the `Warning` stream.
+    Warning(PsValue),
+    /// A verbose trace record from the `Verbose` stream.
+    Verbose(PsValue),
+    /// A debug trace record from the `Debug` stream.
+    Debug(PsValue),
+    /// An information record from the `Information` stream.
+    Information(PsValue),
+    /// A progress record from the `Progress` stream.
+    Progress(PsValue),
+    /// A server-reported [`PipelineState`] transition.
+    State(PipelineState),
 }
 
 /// Server-reported pipeline state (MS-PSRP §2.2.3.5).
@@ -181,11 +212,26 @@ impl Command {
         self
     }
 
+    /// Ergonomic shorthand for [`with_parameter`](Self::with_parameter) that
+    /// accepts any value convertible into [`PsValue`] (for example `&str`,
+    /// `i32`, `bool`, `Vec<u8>`, `Uuid`).
+    #[must_use]
+    pub fn with_param(self, name: impl Into<String>, value: impl Into<PsValue>) -> Self {
+        self.with_parameter(name, value.into())
+    }
+
     /// Add a positional argument (builder style).
     #[must_use]
     pub fn with_argument(mut self, value: PsValue) -> Self {
         self.arguments.push(Argument::Positional(value));
         self
+    }
+
+    /// Ergonomic shorthand for [`with_argument`](Self::with_argument) that
+    /// accepts any value convertible into [`PsValue`].
+    #[must_use]
+    pub fn with_arg(self, value: impl Into<PsValue>) -> Self {
+        self.with_argument(value.into())
     }
 
     /// Add a switch parameter (builder style). Emits `-SwitchName` with no
@@ -221,6 +267,7 @@ pub struct Pipeline {
     /// fresh v4 UUID is generated). Set via the doc-hidden
     /// `__with_forced_pid_for_test` to allow unit tests to seed mock
     /// inboxes with messages targeting a known PID.
+    #[cfg(any(test, feature = "__internal"))]
     pub(crate) forced_pid: Option<Uuid>,
 }
 
@@ -232,6 +279,7 @@ impl Pipeline {
             no_input: true,
             add_invocation_info: true,
             add_to_history: false,
+            #[cfg(any(test, feature = "__internal"))]
             forced_pid: None,
         }
     }
@@ -244,14 +292,24 @@ impl Pipeline {
             no_input: true,
             add_invocation_info: true,
             add_to_history: false,
+            #[cfg(any(test, feature = "__internal"))]
             forced_pid: None,
         }
+    }
+
+    fn allocate_pid(&self) -> Uuid {
+        #[cfg(any(test, feature = "__internal"))]
+        if let Some(pid) = self.forced_pid {
+            return pid;
+        }
+        Uuid::new_v4()
     }
 
     /// Test-only: pin the pipeline's PID to a known value so unit tests
     /// can seed mock inboxes with matching messages. Never call from
     /// production code — the security check that filters incoming
     /// messages by PID relies on the PID being unguessable.
+    #[cfg(any(test, feature = "__internal"))]
     #[doc(hidden)]
     #[must_use]
     pub fn __with_forced_pid_for_test(mut self, pid: Uuid) -> Self {
@@ -259,11 +317,12 @@ impl Pipeline {
         self
     }
 
-    /// Enable client-to-server input streaming for this pipeline.
+    /// Enable or disable client-to-server input streaming for this pipeline.
     ///
-    /// Setting this to `true` (the default for [`start`](Self::start)-based
-    /// streaming) signals the server that it should wait for
-    /// `PipelineInput` messages before running.
+    /// Defaults to `false` (`NoInput=true`, so the script runs immediately
+    /// without waiting for input). Call `.with_input(true)` before
+    /// [`start`](Self::start) to signal the server that it should wait for
+    /// `PipelineInput` messages sent via [`PipelineHandle::write_input`].
     #[must_use]
     pub fn with_input(mut self, streaming: bool) -> Self {
         self.no_input = !streaming;
@@ -345,12 +404,14 @@ impl Pipeline {
         self,
         pool: &mut RunspacePool<T>,
     ) -> Result<PipelineHandle<'_, T>> {
+        pool.ensure_state(RunspacePoolState::Opened)?;
         if self.commands.is_empty() {
             return Err(PsrpError::protocol("pipeline is empty"));
         }
-        let pid = self.forced_pid.unwrap_or_else(Uuid::new_v4);
+        let pid = self.allocate_pid();
         let rpid = pool.id();
-        let body = self.create_pipeline_xml();
+        let body = self.create_pipeline_xml(pool.host_info());
+        let budget = DecodeBudget::new(pool.receive_limits().max_pipeline_size());
         pool.send_pipeline_message(MessageType::CreatePipeline, pid, body)
             .await?;
         Ok(PipelineHandle {
@@ -358,6 +419,7 @@ impl Pipeline {
             pid,
             rpid,
             input_closed: self.no_input,
+            events: PipelineEventState::new(budget),
         })
     }
 
@@ -383,19 +445,22 @@ impl Pipeline {
         pool: &mut RunspacePool<T>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<PipelineResult> {
+        let handle = self.start(pool).await?;
+        handle.drain_to_result(cancel).await
+    }
+
+    pub(crate) fn prepare_start(&self, host_info: &HostInfo) -> Result<(Uuid, String, bool)> {
         if self.commands.is_empty() {
             return Err(PsrpError::protocol("pipeline is empty"));
         }
-        let pid = self.forced_pid.unwrap_or_else(Uuid::new_v4);
-        let rpid = pool.id();
-        let body = self.create_pipeline_xml();
-        pool.send_pipeline_message(MessageType::CreatePipeline, pid, body)
-            .await?;
-
-        drain_pipeline(pool, pid, rpid, cancel).await
+        Ok((
+            self.allocate_pid(),
+            self.create_pipeline_xml(host_info),
+            self.no_input,
+        ))
     }
 
-    fn create_pipeline_xml(&self) -> String {
+    fn create_pipeline_xml(&self, host_info: &HostInfo) -> String {
         use crate::clixml::encode::{
             PipelineArgSpec, PipelineCommandSpec, build_create_pipeline_xml,
         };
@@ -423,32 +488,173 @@ impl Pipeline {
             self.no_input,
             self.add_to_history,
             self.add_invocation_info,
+            host_info,
             &specs,
         )
     }
 
     /// Build the outer `CreatePipeline` XML that wraps the command list.
-    #[doc(hidden)]
-    pub fn __create_pipeline_xml_for_test(&self) -> String {
-        self.create_pipeline_xml()
+    #[cfg(test)]
+    fn __create_pipeline_xml_for_test(&self) -> String {
+        self.create_pipeline_xml(&HostInfo::null())
     }
 }
 
 /// Live handle to a running pipeline.
 ///
-/// Created by [`Pipeline::start`]. Lets the caller stream input objects,
-/// then drives the receive loop with [`PipelineHandle::collect`] or
-/// [`PipelineHandle::collect_with_cancel`].
+/// Created by [`Pipeline::start`]. Lets the caller stream input objects via
+/// [`PipelineHandle::write_input`], stream output/stream events incrementally
+/// via [`PipelineHandle::next_event`] / [`PipelineHandle::next_event_with_cancel`],
+/// or drain everything into a [`PipelineResult`] via [`PipelineHandle::collect`]
+/// / [`PipelineHandle::collect_with_cancel`].
 ///
 /// The handle borrows the pool mutably, so exactly one pipeline can be
-/// alive at a time. Drop the handle without calling `collect` to abort
-/// locally (the server will still process the pipeline, but the handle
-/// won't drain its output).
+/// alive at a time. Drop the handle without calling `collect` (or draining
+/// `next_event` to `None`) to abort locally (the server will still process
+/// the pipeline, but the handle won't drain its output).
+/// Shared per-pipeline event accumulation, decode-budget tracking, and
+/// terminal-state transition logic used by both [`PipelineHandle`] and
+/// [`ConcurrentPipelineHandle`](crate::ConcurrentPipelineHandle).
+pub(crate) struct PipelineEventState {
+    pub(crate) budget: DecodeBudget,
+    /// Events decoded from a single PSRP message that carried multiple CLIXML
+    /// values, drained in FIFO order before reading again from the transport.
+    pending_events: VecDeque<PipelineEvent>,
+    /// Pre-formatted summaries of up to [`MAX_DESCRIBED_ERRORS`] errors seen
+    /// on the error stream, kept in O(1) memory for `PipelineFailed`.
+    first_error_descriptions: Vec<String>,
+    /// Total count of error values observed on the error stream.
+    total_error_count: usize,
+    /// Set once a stop signal was sent due to caller cancellation.
+    pub(crate) cancel_signalled: bool,
+    /// Set once a terminal state or terminal error has ended the pipeline.
+    pub(crate) finished: bool,
+    /// Latest known pipeline state.
+    pub(crate) state: PipelineState,
+}
+
+impl PipelineEventState {
+    pub(crate) fn new(budget: DecodeBudget) -> Self {
+        Self {
+            budget,
+            pending_events: VecDeque::new(),
+            first_error_descriptions: Vec::new(),
+            total_error_count: 0,
+            cancel_signalled: false,
+            finished: false,
+            state: PipelineState::Running,
+        }
+    }
+
+    pub(crate) fn mark_cancel_signalled(&mut self) {
+        self.cancel_signalled = true;
+        self.pending_events.clear();
+    }
+
+    pub(crate) fn pop_pending(&mut self) -> Option<PipelineEvent> {
+        if self.cancel_signalled {
+            None
+        } else {
+            self.pending_events.pop_front()
+        }
+    }
+
+    pub(crate) fn initial_result(&self) -> PipelineResult {
+        PipelineResult {
+            state: self.state,
+            ..PipelineResult::default()
+        }
+    }
+
+    /// Apply one decoded pipeline message to this state and return either the
+    /// next [`PipelineEvent`] to yield (`Ok(Some(_))`), `Ok(None)` when the
+    /// caller should keep reading, or a terminal error (`Failed` / `Stopped` /
+    /// `Cancelled`).
+    pub(crate) fn apply_decoded(
+        &mut self,
+        decoded: DecodedMessage,
+        state_data: &str,
+    ) -> Result<Option<PipelineEvent>> {
+        match decoded {
+            DecodedMessage::State(state) => {
+                self.state = state;
+                match state {
+                    PipelineState::Failed => {
+                        self.finished = true;
+                        Err(PsrpError::PipelineFailed(
+                            self.build_failure_message(state_data),
+                        ))
+                    }
+                    PipelineState::Stopped if self.cancel_signalled => {
+                        self.finished = true;
+                        Err(PsrpError::Cancelled)
+                    }
+                    PipelineState::Stopped => {
+                        self.finished = true;
+                        Err(PsrpError::Stopped)
+                    }
+                    state if state.is_terminal() => {
+                        self.finished = true;
+                        if self.cancel_signalled {
+                            Err(PsrpError::Cancelled)
+                        } else {
+                            Ok(Some(PipelineEvent::State(state)))
+                        }
+                    }
+                    state => {
+                        if self.cancel_signalled {
+                            Ok(None)
+                        } else {
+                            Ok(Some(PipelineEvent::State(state)))
+                        }
+                    }
+                }
+            }
+            DecodedMessage::Events(events) => {
+                for event in &events {
+                    if let PipelineEvent::Error(v) = event {
+                        self.record_error(v);
+                    }
+                }
+                if !self.cancel_signalled {
+                    self.pending_events.extend(events);
+                    return Ok(self.pending_events.pop_front());
+                }
+                Ok(None)
+            }
+            DecodedMessage::Ignored => Ok(None),
+        }
+    }
+
+    fn record_error(&mut self, value: &PsValue) {
+        if self.first_error_descriptions.len() < MAX_DESCRIBED_ERRORS {
+            self.first_error_descriptions.push(escape_remote_text(
+                error_text(value).trim(),
+                MAX_SERVER_MESSAGE_CHARS,
+            ));
+        }
+        self.total_error_count = self.total_error_count.saturating_add(1);
+    }
+
+    fn build_failure_message(&self, state_data: &str) -> String {
+        let more = self
+            .total_error_count
+            .saturating_sub(self.first_error_descriptions.len());
+        failure_message_from_parts(
+            state_data,
+            self.first_error_descriptions.clone(),
+            more,
+            &self.budget,
+        )
+    }
+}
+
 pub struct PipelineHandle<'p, T: PsrpTransport> {
     pool: &'p mut RunspacePool<T>,
     pid: Uuid,
     rpid: Uuid,
     input_closed: bool,
+    events: PipelineEventState,
 }
 
 impl<T: PsrpTransport> std::fmt::Debug for PipelineHandle<'_, T> {
@@ -457,6 +663,8 @@ impl<T: PsrpTransport> std::fmt::Debug for PipelineHandle<'_, T> {
             .field("pid", &self.pid)
             .field("rpid", &self.rpid)
             .field("input_closed", &self.input_closed)
+            .field("state", &self.events.state)
+            .field("finished", &self.events.finished)
             .finish()
     }
 }
@@ -492,11 +700,62 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
             .await
     }
 
-    /// Drain every server message until the pipeline reaches a terminal
-    /// state and return the collected [`PipelineResult`].
+    /// Receive the next [`PipelineEvent`] from this pipeline in real time.
+    ///
+    /// Returns `Ok(Some(event))` for every value on the seven PSRP streams
+    /// and every [`PipelineState`] message. When the pipeline finishes with
+    /// [`PipelineState::Completed`] or [`PipelineState::Disconnected`], that
+    /// terminal [`PipelineEvent::State`] is returned first, and every
+    /// subsequent call returns `Ok(None)`.
+    ///
+    /// Host callbacks (`PsHost`) arriving while reading are dispatched
+    /// transparently. Every decoded stream value is charged **cumulatively**
+    /// against the pool's
+    /// [`ReceiveLimits::max_pipeline_size`](crate::ReceiveLimits::max_pipeline_size)
+    /// for the lifetime of the pipeline (size `max_pipeline_size` accordingly
+    /// for long-running high-volume streams).
+    ///
+    /// If the pipeline was started with [`Pipeline::with_input`] (`true`), call
+    /// [`end_input`](Self::end_input) once all input has been written (or
+    /// interleave `write_input` and `next_event` if the remote command emits
+    /// output per input object).
+    ///
+    /// # Cancel safety
+    ///
+    /// Prefer [`next_event_with_cancel`](Self::next_event_with_cancel) over
+    /// dropping this future inside `tokio::select!` or `tokio::time::timeout`.
+    /// Over WinRM, a dropped `Receive` is parked and resumed, but dropping
+    /// `next_event` while answering a host call or reading over SSH can leave
+    /// the pool desynchronized; close the pool instead of reusing it if this
+    /// future is dropped before completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PsrpError::PipelineFailed`] on `Failed`,
+    /// [`PsrpError::Stopped`] on `Stopped`, or any transport / decode /
+    /// receive-limit error (stopping and abandoning the remote command on
+    /// local decode or limit errors).
+    pub async fn next_event(&mut self) -> Result<Option<PipelineEvent>> {
+        self.next_event_inner(None).await
+    }
+
+    /// Like [`next_event`](Self::next_event), with cooperative cancellation.
+    ///
+    /// If `cancel` fires (either before or during the read), sends a stop
+    /// signal once, drains until the server confirms `Stopped` (or ends the
+    /// command), and returns [`PsrpError::Cancelled`].
+    pub async fn next_event_with_cancel(
+        &mut self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<PipelineEvent>> {
+        self.next_event_inner(Some(cancel)).await
+    }
+
+    /// Drain every remaining server message until the pipeline reaches a
+    /// terminal state and return the collected [`PipelineResult`].
     pub async fn collect(mut self) -> Result<PipelineResult> {
         self.end_input().await?;
-        self.drain_loop(tokio_util::sync::CancellationToken::new())
+        self.drain_to_result(tokio_util::sync::CancellationToken::new())
             .await
     }
 
@@ -506,11 +765,12 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<PipelineResult> {
         self.end_input().await?;
-        self.drain_loop(cancel).await
+        self.drain_to_result(cancel).await
     }
 
     /// Ask the server to stop the pipeline. Returns immediately; call
-    /// [`collect`](Self::collect) afterwards to drain the `Stopped` ACK.
+    /// [`collect`](Self::collect) or [`next_event`](Self::next_event)
+    /// afterwards to drain the `Stopped` ACK.
     pub async fn stop(&mut self) -> Result<()> {
         self.pool.signal_transport_stop().await
     }
@@ -521,130 +781,202 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
         self.pid
     }
 
-    async fn drain_loop(
+    /// Core receive loop behind [`next_event`](Self::next_event),
+    /// [`next_event_with_cancel`](Self::next_event_with_cancel),
+    /// [`collect_with_cancel`](Self::collect_with_cancel), and
+    /// [`Pipeline::run_all_streams_with_cancel`].
+    ///
+    /// Every decoded value is charged against the pipeline's `DecodeBudget`
+    /// (`ReceiveLimits::max_pipeline_size`), all streams together. When the
+    /// client gives up on a message it has read (malformed, or past a limit),
+    /// the command is asked to stop and abandoned on the transport before the
+    /// error is returned.
+    async fn next_event_inner(
         &mut self,
-        cancel: tokio_util::sync::CancellationToken,
-    ) -> Result<PipelineResult> {
-        drain_pipeline(self.pool, self.pid, self.rpid, cancel).await
-    }
-}
-
-/// Read the messages of pipeline `pid` until it reaches a terminal state:
-/// the one receive loop behind [`Pipeline::run_all_streams_with_cancel`] and
-/// [`PipelineHandle::collect_with_cancel`].
-///
-/// What the pipeline returns is held in memory until it ends, and the server
-/// decides how much that is, so the values are decoded against the pool's
-/// [`ReceiveLimits::max_pipeline_size`](crate::ReceiveLimits::max_pipeline_size),
-/// all streams together.
-///
-/// When the client gives up on a message it has read (malformed, or past a
-/// limit), the command is still running on the server: it is asked to stop
-/// before the error is returned.
-async fn drain_pipeline<T: PsrpTransport>(
-    pool: &mut RunspacePool<T>,
-    pid: Uuid,
-    rpid: Uuid,
-    cancel: tokio_util::sync::CancellationToken,
-) -> Result<PipelineResult> {
-    let mut budget = DecodeBudget::new(pool.receive_limits().max_pipeline_size());
-    let mut result = PipelineResult {
-        state: PipelineState::Running,
-        ..PipelineResult::default()
-    };
-    let mut cancel_signalled = false;
-    loop {
-        // If the caller asked to cancel, fire a stop signal (once) then
-        // keep draining until the server confirms `Stopped`.
-        if !cancel_signalled && cancel.is_cancelled() {
-            pool.signal_transport_stop().await?;
-            cancel_signalled = true;
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Option<PipelineEvent>> {
+        if self.events.finished {
+            return Ok(None);
         }
-        let msg = tokio::select! {
-            biased;
-            () = cancel.cancelled(), if !cancel_signalled => {
-                pool.signal_transport_stop().await?;
-                cancel_signalled = true;
-                continue;
+
+        loop {
+            // If the caller asked to cancel, fire a stop signal (once) then
+            // keep draining until the server confirms `Stopped`.
+            if !self.events.cancel_signalled
+                && cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
+                if let Err(e) = self.pool.signal_transport_stop().await {
+                    self.events.finished = true;
+                    return Err(e);
+                }
+                self.events.mark_cancel_signalled();
             }
-            msg = pool.next_message() => match msg {
+
+            if let Some(event) = self.events.pop_pending() {
+                return Ok(Some(event));
+            }
+
+            let received = match cancel {
+                Some(token) if !self.events.cancel_signalled => {
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => {
+                            if let Err(e) = self.pool.signal_transport_stop().await {
+                                self.events.finished = true;
+                                return Err(e);
+                            }
+                            self.events.mark_cancel_signalled();
+                            continue;
+                        }
+                        msg = self.pool.next_message() => msg,
+                    }
+                }
+                _ => self.pool.next_message().await,
+            };
+
+            let msg = match received {
                 Ok(msg) => msg,
                 // The transport saw the command disappear after the
                 // stop signal (WinRM): that is the end of the stop.
-                Err(PsrpError::Stopped) if cancel_signalled => {
+                Err(PsrpError::Stopped) if self.events.cancel_signalled => {
+                    self.events.finished = true;
                     return Err(PsrpError::Cancelled);
                 }
                 Err(e) => {
-                    stop_abandoned_pipeline(pool, cancel_signalled).await;
+                    stop_abandoned_pipeline(self.pool, self.events.cancel_signalled).await;
+                    self.events.finished = true;
                     return Err(e);
                 }
-            },
-        };
-        // Drop messages that don't belong to this pipeline. A
-        // malicious or buggy server can otherwise smuggle output,
-        // errors, or terminal-state ACKs from a different pipeline
-        // (or a forged PID) into this pipeline's result.
-        if msg.pid != pid || msg.rpid != rpid {
-            tracing::debug!(
-                expected_pid = %pid,
-                got_pid = %msg.pid,
-                expected_rpid = %rpid,
-                got_rpid = %msg.rpid,
-                mt = ?msg.message_type,
-                "dropping pipeline message with mismatched pid/rpid",
-            );
-            continue;
-        }
-        let state = match file_message(&msg, &mut result, &mut budget) {
-            Ok(state) => state,
-            Err(e) => {
-                stop_abandoned_pipeline(pool, cancel_signalled).await;
-                return Err(e);
+            };
+
+            // Drop messages that don't belong to this pipeline. A
+            // malicious or buggy server can otherwise smuggle output,
+            // errors, or terminal-state ACKs from a different pipeline
+            // (or a forged PID) into this pipeline's result.
+            if msg.pid != self.pid || msg.rpid != self.rpid {
+                tracing::debug!(
+                    expected_pid = %self.pid,
+                    got_pid = %msg.pid,
+                    expected_rpid = %self.rpid,
+                    got_rpid = %msg.rpid,
+                    mt = ?msg.message_type,
+                    "dropping pipeline message with mismatched pid/rpid",
+                );
+                continue;
             }
-        };
-        match state {
-            Some(PipelineState::Failed) => {
-                return Err(PsrpError::PipelineFailed(failure_message(
-                    &msg.data,
-                    &result.errors,
-                    &budget,
-                )));
+
+            let decoded = match decode_pipeline_message(
+                &msg,
+                &mut self.events.budget,
+                self.events.cancel_signalled,
+            ) {
+                Ok(decoded) => decoded,
+                Err(e) => {
+                    stop_abandoned_pipeline(self.pool, self.events.cancel_signalled).await;
+                    self.events.finished = true;
+                    return Err(e);
+                }
+            };
+
+            if let Some(event) = self.events.apply_decoded(decoded, &msg.data)? {
+                return Ok(Some(event));
             }
-            Some(PipelineState::Stopped) if cancel_signalled => return Err(PsrpError::Cancelled),
-            Some(PipelineState::Stopped) => return Err(PsrpError::Stopped),
-            Some(state) if state.is_terminal() => return Ok(result),
-            _ => {}
         }
+    }
+
+    /// Collect every remaining event into a [`PipelineResult`].
+    async fn drain_to_result(
+        mut self,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<PipelineResult> {
+        let mut result = self.events.initial_result();
+        while let Some(event) = self.next_event_with_cancel(&cancel).await? {
+            file_event(event, &mut result);
+        }
+        Ok(result)
+    }
+}
+
+pub(crate) enum DecodedMessage {
+    Events(Vec<PipelineEvent>),
+    State(PipelineState),
+    Ignored,
+}
+
+/// Decode one pipeline PSRP message against `budget` into stream events or a
+/// [`PipelineState`].
+///
+/// When `discard` is `true` (draining after caller cancellation), stream
+/// values are validated with [`parse_clixml_transient`] so malformed XML or an
+/// oversized individual message still aborts the drain, without charging the
+/// pipeline's cumulative budget (which may already be nearly full).
+pub(crate) fn decode_pipeline_message(
+    msg: &PsrpMessage,
+    budget: &mut DecodeBudget,
+    discard: bool,
+) -> Result<DecodedMessage> {
+    let wrap: fn(PsValue) -> PipelineEvent = match msg.message_type {
+        MessageType::PipelineOutput => PipelineEvent::Output,
+        MessageType::ErrorRecord => PipelineEvent::Error,
+        MessageType::WarningRecord => PipelineEvent::Warning,
+        MessageType::VerboseRecord => PipelineEvent::Verbose,
+        MessageType::DebugRecord => PipelineEvent::Debug,
+        MessageType::InformationRecord => PipelineEvent::Information,
+        MessageType::ProgressRecord => PipelineEvent::Progress,
+        MessageType::PipelineState => {
+            // Read and dropped: bounded by the pipeline's limit on its own,
+            // and not taken from it.
+            let state = extract_pipeline_state(&msg.data, budget)?;
+            return Ok(DecodedMessage::State(state));
+        }
+        _ => return Ok(DecodedMessage::Ignored),
+    };
+    let values = if discard {
+        parse_clixml_transient(&msg.data, budget)?
+    } else {
+        parse_clixml_within(&msg.data, budget)?
+    };
+    Ok(DecodedMessage::Events(
+        values.into_iter().map(wrap).collect(),
+    ))
+}
+
+/// File a single [`PipelineEvent`] into the matching stream of `result`.
+pub(crate) fn file_event(event: PipelineEvent, result: &mut PipelineResult) {
+    match event {
+        PipelineEvent::Output(v) => result.output.push(v),
+        PipelineEvent::Error(v) => result.errors.push(v),
+        PipelineEvent::Warning(v) => result.warnings.push(v),
+        PipelineEvent::Verbose(v) => result.verbose.push(v),
+        PipelineEvent::Debug(v) => result.debug.push(v),
+        PipelineEvent::Information(v) => result.information.push(v),
+        PipelineEvent::Progress(v) => result.progress.push(v),
+        PipelineEvent::State(s) => result.state = s,
     }
 }
 
 /// File one message of the pipeline under its stream in `result`, decoded
 /// against `budget`. A `PipelineState` message updates `result.state` and
 /// its state is returned; a message of any other type is ignored.
+#[cfg(test)]
 fn file_message(
     msg: &PsrpMessage,
     result: &mut PipelineResult,
     budget: &mut DecodeBudget,
 ) -> Result<Option<PipelineState>> {
-    let stream = match msg.message_type {
-        MessageType::PipelineOutput => &mut result.output,
-        MessageType::ErrorRecord => &mut result.errors,
-        MessageType::WarningRecord => &mut result.warnings,
-        MessageType::VerboseRecord => &mut result.verbose,
-        MessageType::DebugRecord => &mut result.debug,
-        MessageType::InformationRecord => &mut result.information,
-        MessageType::ProgressRecord => &mut result.progress,
-        MessageType::PipelineState => {
-            // Read and dropped: bounded by the pipeline's limit on its own,
-            // and not taken from it.
-            let state = extract_pipeline_state(&msg.data, budget)?;
+    match decode_pipeline_message(msg, budget, false)? {
+        DecodedMessage::State(state) => {
             result.state = state;
-            return Ok(Some(state));
+            Ok(Some(state))
         }
-        _ => return Ok(None),
-    };
-    stream.extend(parse_clixml_within(&msg.data, budget)?);
-    Ok(None)
+        DecodedMessage::Events(events) => {
+            for event in events {
+                file_event(event, result);
+            }
+            Ok(None)
+        }
+        DecodedMessage::Ignored => Ok(None),
+    }
 }
 
 /// Ask the server to stop a pipeline the client has just given up on, best
@@ -672,7 +1004,7 @@ pub(crate) async fn stop_abandoned_pipeline<T: PsrpTransport>(
 /// The output of a pipeline that ran to its end. `Disconnected` is terminal
 /// but is not that: a caller that gets the output alone cannot tell that it
 /// stops short, so it gets an error instead.
-fn completed_output(result: PipelineResult) -> Result<Vec<PsValue>> {
+pub(crate) fn completed_output(result: PipelineResult) -> Result<Vec<PsValue>> {
     if result.state == PipelineState::Disconnected {
         return Err(PsrpError::BadState {
             expected: format!("{:?}", PipelineState::Completed),
@@ -699,13 +1031,23 @@ pub(crate) fn extract_pipeline_state(xml: &str, budget: &DecodeBudget) -> Result
 /// there, not in the error stream), then the errors written to the error
 /// stream, whichever there are, the same text not repeated. Everything the
 /// server wrote is escaped and bounded.
+#[cfg(any(test, feature = "__internal"))]
 pub(crate) fn failure_message(
     state_data: &str,
     errors: &[PsValue],
     budget: &DecodeBudget,
 ) -> String {
+    let (parts, more) = describe_parts(errors);
+    failure_message_from_parts(state_data, parts, more, budget)
+}
+
+pub(crate) fn failure_message_from_parts(
+    state_data: &str,
+    mut parts: Vec<String>,
+    more: usize,
+    budget: &DecodeBudget,
+) -> String {
     let reason = crate::runspace::state::terminal_state_reason(state_data, budget);
-    let (mut parts, more) = describe_parts(errors);
     // Both are trimmed, escaped and cut the same way, so the same error
     // reads the same in each; an error that merely contains the reason
     // (`File not found: foo` and `foo`) is a different error.
@@ -718,7 +1060,7 @@ pub(crate) fn failure_message(
 }
 
 /// How many errors of the error stream a failure message quotes.
-const MAX_DESCRIBED_ERRORS: usize = 8;
+pub(crate) const MAX_DESCRIBED_ERRORS: usize = 8;
 
 /// One line for each of the first [`MAX_DESCRIBED_ERRORS`] errors, joined
 /// with `; `: the exception message of an `ErrorRecord`, else the text of
@@ -741,6 +1083,7 @@ fn join_parts(mut parts: Vec<String>, more: usize) -> String {
 }
 
 /// The quoted errors, and how many were left out.
+#[cfg(any(test, feature = "__internal"))]
 fn describe_parts(errors: &[PsValue]) -> (Vec<String>, usize) {
     let parts = errors
         .iter()
@@ -752,7 +1095,7 @@ fn describe_parts(errors: &[PsValue]) -> (Vec<String>, usize) {
 
 /// What to say of one error of the error stream: its exception message,
 /// else the identifier of the error, else the value itself.
-fn error_text(v: &PsValue) -> String {
+pub(crate) fn error_text(v: &PsValue) -> String {
     if let PsValue::String(s) = v {
         return s.clone();
     }
@@ -777,7 +1120,53 @@ fn error_text(v: &PsValue) -> String {
                 .fully_qualified_error_id
                 .filter(|id| !id.trim().is_empty())
         })
-        .unwrap_or_else(|| format!("{v:?}"))
+        .unwrap_or_else(|| bounded_debug_string(v, MAX_SERVER_MESSAGE_CHARS.saturating_mul(4)))
+}
+
+/// Format `v` via `Debug`, stopping once `max_bytes` are buffered so an
+/// adversarial multi-megabyte `ErrorRecord` never triggers a full allocation
+/// before [`escape_remote_text`] truncates it.
+fn bounded_debug_string(v: &PsValue, max_bytes: usize) -> String {
+    use std::fmt::Write as _;
+
+    struct Bounded {
+        out: String,
+        max_bytes: usize,
+    }
+
+    impl std::fmt::Write for Bounded {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let remaining = self.max_bytes.saturating_sub(self.out.len());
+            if remaining == 0 {
+                return Err(std::fmt::Error);
+            }
+            if s.len() <= remaining {
+                self.out.push_str(s);
+                Ok(())
+            } else {
+                // Stop on a valid UTF-8 character boundary within `remaining`.
+                let mut end = 0usize;
+                for (idx, ch) in s.char_indices() {
+                    let next = idx.saturating_add(ch.len_utf8());
+                    if next > remaining {
+                        break;
+                    }
+                    end = next;
+                }
+                if let Some(prefix) = s.get(..end) {
+                    self.out.push_str(prefix);
+                }
+                Err(std::fmt::Error)
+            }
+        }
+    }
+
+    let mut writer = Bounded {
+        out: String::with_capacity(max_bytes.min(256)),
+        max_bytes,
+    };
+    let _ = write!(writer, "{v:?}");
+    writer.out
 }
 
 #[cfg(test)]
@@ -786,7 +1175,6 @@ mod tests {
     use crate::clixml::to_clixml;
     use crate::fragment::encode_message;
     use crate::message::{Destination, PsrpMessage};
-    use crate::runspace::RunspacePoolState;
     use crate::transport::mock::MockTransport;
 
     /// `failure_message` with the default budget (shadows the glob import).
@@ -1340,6 +1728,25 @@ mod tests {
         }
         let s = Command::script("1+1");
         assert!(s.is_script);
+
+        // Ergonomic Into<PsValue> helpers.
+        let ergonomic = Command::new("Get-Process")
+            .with_param("Name", "svchost")
+            .with_param("Id", 42i32)
+            .with_arg(true);
+        assert_eq!(ergonomic.arguments.len(), 3);
+        assert!(matches!(
+            &ergonomic.arguments[0],
+            Argument::Named { name, value } if name == "Name" && value == &PsValue::String("svchost".into())
+        ));
+        assert!(matches!(
+            &ergonomic.arguments[1],
+            Argument::Named { name, value } if name == "Id" && value == &PsValue::I32(42)
+        ));
+        assert!(matches!(
+            &ergonomic.arguments[2],
+            Argument::Positional(PsValue::Bool(true))
+        ));
     }
 
     #[test]
@@ -2065,5 +2472,502 @@ mod tests {
         );
         assert_eq!(ignored.unwrap(), None);
         assert_eq!(result.output, vec![PsValue::I32(0)]);
+    }
+
+    #[tokio::test]
+    async fn start_and_run_reject_non_opened_pool() {
+        let t = MockTransport::new();
+        let mut pool = opened_pool_with(&t).await;
+        // Drive the pool into Broken via a server state message during key exchange.
+        let broken = make_state_message(
+            MessageType::RunspacePoolState,
+            "RunspaceState",
+            RunspacePoolState::Broken as i32,
+            Uuid::nil(),
+            Uuid::nil(),
+        );
+        t.push_incoming(encode_message(2, &broken));
+        let _ = pool.request_session_key().await;
+        assert_eq!(pool.state(), RunspacePoolState::Broken);
+
+        let start_err = Pipeline::new("Get-Date")
+            .start(&mut pool)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &start_err,
+                PsrpError::BadState { expected, actual }
+                    if expected == "Opened" && actual == "Broken"
+            ),
+            "{start_err:?}"
+        );
+
+        let run_err = Pipeline::new("Get-Date")
+            .run_all_streams(&mut pool)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &run_err,
+                PsrpError::BadState { expected, actual }
+                    if expected == "Opened" && actual == "Broken"
+            ),
+            "{run_err:?}"
+        );
+        let _ = pool.close().await;
+    }
+
+    // ---------- Lot 1B: real-time streaming (`next_event*`) tests ----------
+
+    #[tokio::test]
+    async fn streaming_100_objects_progressively() {
+        let t = MockTransport::new();
+        let mut pool = opened_pool_with(&t).await;
+        let rpid = pool.id();
+        let pid = Uuid::new_v4();
+
+        for i in 0..100i32 {
+            let msg = make_data_message(
+                MessageType::PipelineOutput,
+                format!("<I32>{i}</I32>"),
+                rpid,
+                pid,
+            );
+            t.push_incoming(encode_message((i + 10) as u64, &msg));
+        }
+        // Also queue one message carrying multiple sibling values.
+        t.push_incoming(encode_message(
+            200,
+            &make_data_message(
+                MessageType::PipelineOutput,
+                "<I32>100</I32><I32>101</I32>".into(),
+                rpid,
+                pid,
+            ),
+        ));
+        t.push_incoming(encode_message(
+            201,
+            &make_state_message(
+                MessageType::PipelineState,
+                "PipelineState",
+                PipelineState::Completed as i32,
+                rpid,
+                pid,
+            ),
+        ));
+
+        let mut handle = Pipeline::new("0..101")
+            .__with_forced_pid_for_test(pid)
+            .start(&mut pool)
+            .await
+            .unwrap();
+        // Verify Debug formatting on PipelineHandle.
+        let dbg = format!("{handle:?}");
+        assert!(dbg.contains("PipelineHandle"));
+
+        let mut received = Vec::new();
+        let mut saw_completed = false;
+        while let Some(event) = handle.next_event().await.unwrap() {
+            match event {
+                PipelineEvent::Output(PsValue::I32(n)) => {
+                    assert!(!saw_completed, "output arrived after Completed");
+                    received.push(n);
+                }
+                PipelineEvent::State(PipelineState::Completed) => {
+                    saw_completed = true;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(saw_completed);
+        assert_eq!(received, (0..=101).collect::<Vec<i32>>());
+        // Once finished, subsequent next_event calls return Ok(None).
+        assert_eq!(handle.next_event().await.unwrap(), None);
+        drop(handle);
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_cancel_mid_stream() {
+        let t = MockTransport::new();
+        let mut pool = opened_pool_with(&t).await;
+        let rpid = pool.id();
+        let pid = Uuid::new_v4();
+
+        for i in 0..20i32 {
+            t.push_incoming(encode_message(
+                (i + 10) as u64,
+                &make_data_message(
+                    MessageType::PipelineOutput,
+                    format!("<I32>{i}</I32>"),
+                    rpid,
+                    pid,
+                ),
+            ));
+        }
+        t.push_incoming(encode_message(
+            99,
+            &make_state_message(
+                MessageType::PipelineState,
+                "PipelineState",
+                PipelineState::Stopped as i32,
+                rpid,
+                pid,
+            ),
+        ));
+
+        let mut handle = Pipeline::new("0..19")
+            .__with_forced_pid_for_test(pid)
+            .start(&mut pool)
+            .await
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        let mut got = Vec::new();
+        for _ in 0..5 {
+            let ev = handle
+                .next_event_with_cancel(&cancel)
+                .await
+                .unwrap()
+                .unwrap();
+            let PipelineEvent::Output(PsValue::I32(n)) = ev else {
+                panic!("expected Output, got {ev:?}");
+            };
+            got.push(n);
+        }
+        assert_eq!(got, vec![0, 1, 2, 3, 4]);
+        assert!(!stopped(&t));
+
+        // Cancel mid-stream: next call signals stop, drains to Stopped, and
+        // surfaces Cancelled.
+        cancel.cancel();
+        let err = handle.next_event_with_cancel(&cancel).await.unwrap_err();
+        assert!(matches!(err, PsrpError::Cancelled), "{err:?}");
+        assert!(stopped(&t));
+        // Finished handle stays finished.
+        assert_eq!(handle.next_event().await.unwrap(), None);
+        drop(handle);
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_respects_receive_limits() {
+        let node = std::mem::size_of::<PsValue>();
+        let t = MockTransport::new();
+        let (mut pool, pid) = pool_reading(
+            &t,
+            &[
+                (MessageType::PipelineOutput, "<I32>1</I32>"),
+                (MessageType::WarningRecord, "<I32>2</I32>"),
+                (MessageType::PipelineOutput, "<I32>3</I32>"),
+                (MessageType::PipelineState, COMPLETED),
+            ],
+        )
+        .await;
+        // Room for 2 values, not 3.
+        pool.set_receive_limits(pool.receive_limits().with_max_pipeline_size(2 * node));
+
+        let mut handle = Pipeline::new("x")
+            .__with_forced_pid_for_test(pid)
+            .start(&mut pool)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            handle.next_event().await.unwrap(),
+            Some(PipelineEvent::Output(PsValue::I32(1)))
+        );
+        assert_eq!(
+            handle.next_event().await.unwrap(),
+            Some(PipelineEvent::Warning(PsValue::I32(2)))
+        );
+        let err = handle.next_event().await.unwrap_err();
+        assert!(matches!(err, PsrpError::Clixml(_)), "{err:?}");
+        assert!(stopped(&t), "command over budget must be stopped");
+        assert_eq!(abandoned(&t), 1);
+        assert_eq!(handle.next_event().await.unwrap(), None);
+        drop(handle);
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_interleaves_all_seven_streams_and_states() {
+        let running = r#"<Obj RefId="0"><MS><I32 N="PipelineState">1</I32></MS></Obj>"#;
+        let t = MockTransport::new();
+        let (mut pool, pid) = pool_reading(
+            &t,
+            &[
+                (MessageType::PipelineState, running),
+                (MessageType::PipelineOutput, "<S>out1</S>"),
+                (MessageType::WarningRecord, "<S>warn1</S>"),
+                (MessageType::ErrorRecord, "<S>err1</S>"),
+                (MessageType::VerboseRecord, "<S>verb1</S>"),
+                (MessageType::DebugRecord, "<S>dbg1</S>"),
+                (MessageType::InformationRecord, "<S>info1</S>"),
+                (MessageType::ProgressRecord, "<S>prog1</S>"),
+                (MessageType::PipelineOutput, "<S>out2</S>"),
+                (MessageType::PipelineState, COMPLETED),
+            ],
+        )
+        .await;
+
+        let mut handle = Pipeline::new("interleaved")
+            .__with_forced_pid_for_test(pid)
+            .start(&mut pool)
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = handle.next_event().await.unwrap() {
+            events.push(ev);
+        }
+
+        assert_eq!(
+            events,
+            vec![
+                PipelineEvent::State(PipelineState::Running),
+                PipelineEvent::Output(PsValue::String("out1".into())),
+                PipelineEvent::Warning(PsValue::String("warn1".into())),
+                PipelineEvent::Error(PsValue::String("err1".into())),
+                PipelineEvent::Verbose(PsValue::String("verb1".into())),
+                PipelineEvent::Debug(PsValue::String("dbg1".into())),
+                PipelineEvent::Information(PsValue::String("info1".into())),
+                PipelineEvent::Progress(PsValue::String("prog1".into())),
+                PipelineEvent::Output(PsValue::String("out2".into())),
+                PipelineEvent::State(PipelineState::Completed),
+            ]
+        );
+        drop(handle);
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_handles_host_calls_mid_stream() {
+        use std::sync::Arc;
+
+        let t = MockTransport::new();
+        let host = crate::host::BufferedHost::new();
+        t.inbox.lock().unwrap().push_front(encode_message(
+            1,
+            &make_state_message(
+                MessageType::RunspacePoolState,
+                "RunspaceState",
+                RunspacePoolState::Opened as i32,
+                Uuid::nil(),
+                Uuid::nil(),
+            ),
+        ));
+        let mut pool =
+            RunspacePool::open_with_options_and_host(t.clone(), 1, 1, Arc::new(host.clone()))
+                .await
+                .unwrap();
+        let rpid = pool.id();
+        let pid = Uuid::new_v4();
+
+        let host_call_body = to_clixml(&PsValue::Object(
+            PsObject::new()
+                .with("ci", PsValue::I64(1))
+                .with(
+                    "mi",
+                    PsValue::I64(crate::host::HostMethodId::WriteLine2.to_i64()),
+                )
+                .with(
+                    "mp",
+                    PsValue::List(vec![PsValue::String("from-write-host".into())]),
+                ),
+        ));
+        t.push_incoming(encode_message(
+            10,
+            &make_data_message(
+                MessageType::PipelineOutput,
+                "<I32>1</I32>".into(),
+                rpid,
+                pid,
+            ),
+        ));
+        t.push_incoming(encode_message(
+            11,
+            &make_data_message(MessageType::PipelineHostCall, host_call_body, rpid, pid),
+        ));
+        t.push_incoming(encode_message(
+            12,
+            &make_data_message(
+                MessageType::PipelineOutput,
+                "<I32>2</I32>".into(),
+                rpid,
+                pid,
+            ),
+        ));
+        t.push_incoming(encode_message(
+            13,
+            &make_data_message(MessageType::PipelineState, COMPLETED.into(), rpid, pid),
+        ));
+
+        let mut handle = Pipeline::new("stream-with-host")
+            .__with_forced_pid_for_test(pid)
+            .start(&mut pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.next_event().await.unwrap(),
+            Some(PipelineEvent::Output(PsValue::I32(1)))
+        );
+        assert_eq!(
+            handle.next_event().await.unwrap(),
+            Some(PipelineEvent::Output(PsValue::I32(2)))
+        );
+        assert_eq!(host.lines(), vec!["from-write-host".to_string()]);
+        assert_eq!(
+            handle.next_event().await.unwrap(),
+            Some(PipelineEvent::State(PipelineState::Completed))
+        );
+        assert_eq!(handle.next_event().await.unwrap(), None);
+        drop(handle);
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_failed_pipeline_caps_accumulated_errors() {
+        let t = MockTransport::new();
+        let mut pool = opened_pool_with(&t).await;
+        let rpid = pool.id();
+        let pid = Uuid::new_v4();
+
+        for i in 0..12 {
+            t.push_incoming(encode_message(
+                (i + 10) as u64,
+                &make_data_message(MessageType::ErrorRecord, format!("<S>e{i}</S>"), rpid, pid),
+            ));
+        }
+        t.push_incoming(encode_message(
+            50,
+            &make_data_message(
+                MessageType::PipelineState,
+                state_data_with_reason("fatal"),
+                rpid,
+                pid,
+            ),
+        ));
+
+        let mut handle = Pipeline::new("boom")
+            .__with_forced_pid_for_test(pid)
+            .start(&mut pool)
+            .await
+            .unwrap();
+        let mut seen_errors = 0usize;
+        let err = loop {
+            match handle.next_event().await {
+                Ok(Some(PipelineEvent::Error(_))) => seen_errors += 1,
+                Ok(other) => panic!("unexpected event: {other:?}"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(seen_errors, 12);
+        let PsrpError::PipelineFailed(msg) = err else {
+            panic!("expected PipelineFailed, got {err:?}");
+        };
+        assert!(msg.starts_with("fatal; e0; e1; "), "{msg}");
+        assert!(msg.ends_with("e7; … and 4 more"), "{msg}");
+        drop(handle);
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_cancel_returns_cancelled_even_if_completed_arrives() {
+        // Server finishes naturally with Output + Completed while our stop
+        // signal is in flight: because post-cancel events were dropped, the
+        // caller must get Err(Cancelled), never Ok(Completed) with truncated output.
+        let t = MockTransport::new();
+        let mut pool = opened_pool_with(&t).await;
+        let rpid = pool.id();
+        let pid = Uuid::new_v4();
+
+        t.push_incoming(encode_message(
+            10,
+            &make_data_message(
+                MessageType::PipelineOutput,
+                "<I32>1</I32>".into(),
+                rpid,
+                pid,
+            ),
+        ));
+        t.push_incoming(encode_message(
+            11,
+            &make_data_message(
+                MessageType::PipelineOutput,
+                "<I32>2</I32>".into(),
+                rpid,
+                pid,
+            ),
+        ));
+        t.push_incoming(encode_message(
+            12,
+            &make_data_message(MessageType::PipelineState, COMPLETED.into(), rpid, pid),
+        ));
+
+        let mut handle = Pipeline::new("race")
+            .__with_forced_pid_for_test(pid)
+            .start(&mut pool)
+            .await
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert_eq!(
+            handle.next_event_with_cancel(&cancel).await.unwrap(),
+            Some(PipelineEvent::Output(PsValue::I32(1)))
+        );
+        cancel.cancel();
+        let err = handle.next_event_with_cancel(&cancel).await.unwrap_err();
+        assert!(matches!(err, PsrpError::Cancelled), "{err:?}");
+        assert_eq!(handle.next_event().await.unwrap(), None);
+        drop(handle);
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_cancel_drain_does_not_trip_budget_near_limit() {
+        let t = MockTransport::new();
+        let mut pool = opened_pool_with(&t).await;
+        pool.set_receive_limits(crate::ReceiveLimits::default().with_max_pipeline_size(1024));
+        let rpid = pool.id();
+        let pid = Uuid::new_v4();
+
+        // First message fills most of the 1024-byte pipeline budget.
+        let chunk = format!("<S>{}</S>", "a".repeat(600));
+        t.push_incoming(encode_message(
+            10,
+            &make_data_message(MessageType::PipelineOutput, chunk.clone(), rpid, pid),
+        ));
+        // Second message arrives after cancel; together they would exceed 1024,
+        // but draining after cancel must not charge the cumulative budget.
+        t.push_incoming(encode_message(
+            11,
+            &make_data_message(MessageType::PipelineOutput, chunk, rpid, pid),
+        ));
+        t.push_incoming(encode_message(
+            12,
+            &make_state_message(
+                MessageType::PipelineState,
+                "PipelineState",
+                PipelineState::Stopped as i32,
+                rpid,
+                pid,
+            ),
+        ));
+
+        let mut handle = Pipeline::new("near-limit")
+            .__with_forced_pid_for_test(pid)
+            .start(&mut pool)
+            .await
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert!(matches!(
+            handle.next_event_with_cancel(&cancel).await.unwrap(),
+            Some(PipelineEvent::Output(PsValue::String(_)))
+        ));
+        cancel.cancel();
+        let err = handle.next_event_with_cancel(&cancel).await.unwrap_err();
+        assert!(matches!(err, PsrpError::Cancelled), "{err:?}");
+        drop(handle);
+        let _ = pool.close().await;
     }
 }

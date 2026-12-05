@@ -23,7 +23,10 @@ enum Step {
     /// A `RunspacePoolState` message carrying an arbitrary state code.
     ServerState(i32),
     /// Any other message type, with an arbitrary CLIXML-ish body.
-    ServerMessage { message_type: u32, body: String },
+    ServerMessage {
+        message_type: u32,
+        body: String,
+    },
 }
 
 #[derive(Debug, Arbitrary)]
@@ -57,8 +60,8 @@ fuzz_target!(|input: Input| {
 
     let mut ever_closed = false;
     let mut ever_broken = false;
-    // Set once `close()` has produced actions: from then on the pool is
-    // on its way out and must never be `Opened` again.
+    // Set once `close()` has moved the pool to `Closing`: from then on the
+    // pool is on its way out and must never be `Opened` again.
     let mut close_issued = false;
 
     for step in input.steps.iter().take(64) {
@@ -70,7 +73,8 @@ fuzz_target!(|input: Input| {
                 let _ = machine.connect();
             }
             Step::Close => {
-                close_issued |= !machine.close().is_empty();
+                let _ = machine.close();
+                close_issued |= machine.state() == RunspacePoolState::Closing;
             }
             Step::MarkClosed => machine.mark_closed(),
             Step::ServerState(code) => {

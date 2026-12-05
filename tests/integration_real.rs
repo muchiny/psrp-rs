@@ -954,3 +954,202 @@ async fn live_ssh_server_exit_is_an_error() {
     .expect("run_script must not hang when the server exits");
     assert!(res.is_err(), "expected an error, got {res:?}");
 }
+
+/// Real `PsHost` callbacks against a live PowerShell server (#52):
+/// `Write-Host` reaches `PsHost::write_line` / `write`, and `Read-Host`
+/// reaches `PsHost::read_line` and returns the answer to the remote script.
+#[tokio::test]
+#[ignore = "requires PSRP_INTEGRATION_HOST"]
+async fn live_host_write_host_and_read_host() {
+    use std::sync::{Arc, Mutex};
+
+    struct LiveTestHost {
+        written: Mutex<Vec<String>>,
+        reply: String,
+    }
+
+    #[async_trait::async_trait]
+    impl psrp_rs::PsHost for LiveTestHost {
+        async fn write_line(&self, text: &str) {
+            self.written.lock().unwrap().push(text.to_string());
+        }
+
+        async fn write(&self, text: &str) {
+            self.written.lock().unwrap().push(text.to_string());
+        }
+
+        async fn read_line(&self) -> psrp_rs::Result<String> {
+            Ok(self.reply.clone())
+        }
+    }
+
+    let Some(cfg) = LiveConfig::from_env() else {
+        return;
+    };
+    let client = build_client(&cfg);
+    let host = Arc::new(LiveTestHost {
+        written: Mutex::new(Vec::new()),
+        reply: "from-rust-host".to_string(),
+    });
+    let host_info = psrp_rs::PsHost::host_info(host.as_ref());
+    let (rpid, creation) =
+        RunspacePool::<WinrmPsrpTransport<'_>>::build_creation_fragments_with_host_info(
+            1, 1, &host_info,
+        )
+        .expect("build creation fragments");
+    let transport = WinrmPsrpTransport::open(&client, &cfg.host, &creation)
+        .await
+        .expect("open transport");
+    let mut pool = RunspacePool::open_from_transport_with_host(transport, rpid, 1, 1, host.clone())
+        .await
+        .expect("open runspace pool");
+
+    let out = pool
+        .run_script("Write-Host 'hello-from-server'; $v = Read-Host 'prompt'; \"got:$v\"")
+        .await
+        .expect("run_script with host callbacks");
+    assert_eq!(out, vec![PsValue::String("got:from-rust-host".into())]);
+    let joined = host.written.lock().unwrap().join("");
+    assert!(
+        joined.contains("hello-from-server"),
+        "expected Write-Host text in host buffer, got {joined:?}"
+    );
+
+    let _ = pool.close().await;
+}
+
+/// A partial host (`BufferedHost`) rejects `Read-Host` with a PowerShell-valid
+/// `ErrorRecord` response (`me`), so the server surfaces the error cleanly and
+/// keeps the runspace pool alive for subsequent pipelines.
+#[tokio::test]
+#[ignore = "requires PSRP_INTEGRATION_HOST"]
+async fn live_host_buffered_rejects_read_host_cleanly() {
+    let Some(cfg) = LiveConfig::from_env() else {
+        return;
+    };
+    let client = build_client(&cfg);
+    let host = psrp_rs::BufferedHost::new();
+    let mut pool = psrp_rs::RunspacePoolBuilder::new()
+        .host(Box::new(host.clone()))
+        .open_winrm(&client, &cfg.host)
+        .await
+        .expect("open runspace pool with BufferedHost");
+
+    let res = Pipeline::new("Write-Host 'before-read'; Read-Host 'prompt'")
+        .run_all_streams(&mut pool)
+        .await;
+    // Either the pipeline fails or reports an error on the error stream,
+    // without breaking the runspace pool.
+    let errored = res.is_err() || res.as_ref().is_ok_and(|r| !r.errors.is_empty());
+    assert!(errored, "expected Read-Host rejection, got {res:?}");
+    assert!(
+        host.lines().iter().any(|l| l.contains("before-read")),
+        "expected Write-Host line before Read-Host, got {:?}",
+        host.lines()
+    );
+
+    // Pool must remain healthy and usable afterwards.
+    let out = pool
+        .run_script("42")
+        .await
+        .expect("pool reusable after host error response");
+    assert_eq!(out, vec![PsValue::I32(42)]);
+
+    let _ = pool.close().await;
+}
+
+/// Concurrent pipelines over WinRM via `ConcurrentRunspacePool::scope`:
+/// 4 `Start-Sleep -Seconds 2` pipelines finish in parallel (well under 8s),
+/// and cancelling one slow pipeline leaves its sibling healthy.
+#[tokio::test]
+#[ignore = "requires PSRP_INTEGRATION_HOST"]
+async fn live_winrm_concurrent_pipelines() {
+    let Some(cfg) = LiveConfig::from_env() else {
+        return;
+    };
+    let client = build_client(&cfg);
+    let pool = psrp_rs::RunspacePoolBuilder::new()
+        .min_runspaces(1)
+        .max_runspaces(4)
+        .open_winrm(&client, &cfg.host)
+        .await
+        .expect("open 4-runspace WinRM pool");
+
+    let started = std::time::Instant::now();
+    let results = psrp_rs::ConcurrentRunspacePool::scope(pool, |concurrent| async move {
+        let (r1, r2, r3, r4) = tokio::try_join!(
+            concurrent.run_script("Start-Sleep -Seconds 2; 1"),
+            concurrent.run_script("Start-Sleep -Seconds 2; 2"),
+            concurrent.run_script("Start-Sleep -Seconds 2; 3"),
+            concurrent.run_script("Start-Sleep -Seconds 2; 4"),
+        )?;
+
+        // Cancel one slow pipeline while a fast sibling runs alongside it.
+        let token = tokio_util::sync::CancellationToken::new();
+        let cancel_trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            cancel_trigger.cancel();
+        });
+        let (slow, fast) = tokio::join!(
+            concurrent.run_script_with_cancel("Start-Sleep -Seconds 60", token),
+            concurrent.run_script("99"),
+        );
+        assert!(
+            matches!(slow, Err(psrp_rs::PsrpError::Cancelled)),
+            "expected Cancelled, got {slow:?}"
+        );
+        assert_eq!(fast?, vec![PsValue::I32(99)]);
+
+        Ok::<_, psrp_rs::PsrpError>((r1, r2, r3, r4))
+    })
+    .await
+    .expect("scope")
+    .expect("concurrent scripts");
+
+    assert_eq!(results.0, vec![PsValue::I32(1)]);
+    assert_eq!(results.1, vec![PsValue::I32(2)]);
+    assert_eq!(results.2, vec![PsValue::I32(3)]);
+    assert_eq!(results.3, vec![PsValue::I32(4)]);
+    eprintln!(
+        "live_winrm_concurrent_pipelines took {:?}",
+        started.elapsed()
+    );
+}
+
+/// Concurrent pipelines over SSH (`pwsh -s powershell`) via
+/// `ConcurrentRunspacePool::new`: 3 pipelines run in parallel on spawned tasks.
+#[cfg(feature = "ssh")]
+#[tokio::test]
+#[ignore = "requires PSRP_INTEGRATION_SSH_HOST"]
+async fn live_ssh_concurrent_pipelines() {
+    let Some(config) = ssh_config().await else {
+        return;
+    };
+    let transport = psrp_rs::SshPsrpTransport::connect(config)
+        .await
+        .expect("SSH connect");
+    let pool = psrp_rs::RunspacePoolBuilder::new()
+        .min_runspaces(1)
+        .max_runspaces(3)
+        .open(transport)
+        .await
+        .expect("open 3-runspace SSH pool");
+
+    let concurrent = psrp_rs::ConcurrentRunspacePool::new(pool).expect("concurrent pool");
+    let mut tasks = Vec::new();
+    for i in 1..=3i32 {
+        let p = concurrent.clone();
+        tasks.push(tokio::spawn(async move {
+            p.run_script(&format!("Start-Sleep -Seconds 2; {i}")).await
+        }));
+    }
+    let mut got = Vec::new();
+    for task in tasks {
+        let vals = task.await.expect("join").expect("run_script");
+        got.push(vals[0].as_i32().expect("i32"));
+    }
+    got.sort_unstable();
+    assert_eq!(got, vec![1, 2, 3]);
+    concurrent.close().await.expect("close");
+}

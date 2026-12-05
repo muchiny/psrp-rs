@@ -13,27 +13,11 @@ all-features = true
 [advisories]
 yanked = "deny"
 ignore = [
-  # RUSTSEC-2023-0071 — "Marvin attack" timing side channel in `rsa`.
-  #
-  # MS-PSRP 2.2.2.4 requires RSAES-PKCS1-v1_5 to unwrap the AES session
-  # key used for `SecureString` transport, so the dependency is not
-  # optional. `rsa` 0.10.0 is the fixed release (the advisory lists
-  # `>= 0.10.0`), but this tree cannot reach it yet: `russh` 0.65.1, the
-  # latest, requires `rsa = "=0.10.0-rc.18"`, which the advisory still
-  # covers, and Cargo keeps a single 0.10.x, so `rsa = "0.10"` here fails
-  # to resolve under the `ssh` feature. Nor can one requirement serve
-  # both: 0.10.0 puts `Pkcs1v15Encrypt` behind a `pkcs1v15` feature that
-  # the release candidate does not have. russh's main branch already asks
-  # for `rsa = "0.10"` (seen 2026-11-14): once that is released, move
-  # `rsa` to 0.10 (and `rand` with it), then drop this entry.
-  #
-  # Exposure here is narrow: the crate only ever *decrypts* a session
-  # key that the server encrypted with our own freshly generated,
-  # single-use 2048-bit key pair. Recovering it would need a large
-  # number of adaptive timing measurements against one short-lived key,
-  # after which the attacker would learn a session key they already
-  # produced.
-  { id = "RUSTSEC-2023-0071", reason = "fixed in rsa 0.10.0, out of reach while russh 0.65.1 pins rsa =0.10.0-rc.18; required by MS-PSRP session-key exchange and, via russh/ssh-key, by RSA host/user keys ; revue avant 2027-01-19" },
+  # RUSTSEC-2026-0543 — `chrono` marked unmaintained (not a vulnerability).
+  # Pulled transitively by `russh-util` 0.52.0 (via `russh` 0.65.4, the latest
+  # release) behind the optional `ssh` feature; psrp-rs does not use `chrono`
+  # directly. Drop once `russh` / `russh-util` migrates off `chrono`.
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained notice (non-vulnerability) on transitive chrono 0.4.45 via russh-util 0.52.0 / russh 0.65.4 (latest) ; revue avant 2027-03-01" },
 ]
 
 [licenses]
@@ -41,15 +25,12 @@ allow = [
   "0BSD",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
-  "BSD-2-Clause",
   "BSD-3-Clause",
   # The Mozilla CA root bundle shipped by `webpki-roots`: a data
   # licence, permissive, redistribution explicitly allowed.
   "CDLA-Permissive-2.0",
-  "CC0-1.0",
   "ISC",
   "MIT",
-  "MIT-0",
   "Unicode-3.0",
   "Unlicense",
   "Zlib",
@@ -60,21 +41,10 @@ confidence-threshold = 0.9
 multiple-versions = "deny"
 wildcards = "deny"
 skip = [
-    { crate = "const-oid@0.9.6", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "crypto-common@0.1.7", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "der@0.7.10", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "digest@0.10.7", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "generic-array@0.14.7", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "getrandom@0.2.17", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "pkcs1@0.7.5", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "pkcs8@0.10.2", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "rand@0.8.8", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "rand_core@0.6.4", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "rsa@0.9.10", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "signature@2.2.0", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "spki@0.7.3", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "syn@2.0.119", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
-    { crate = "windows-sys@0.52.0", reason = "doublon transitif, version plus ancienne ; revue avant 2027-01-19" },
+    { crate = "getrandom@0.2.17", reason = "doublon transitif tiré par ring 0.17.14 (vs getrandom 0.4.3 sur rand 0.10 / crypto-bigint) ; revue avant 2027-01-19" },
+    { crate = "shlex@1.3.0", reason = "doublon transitif tiré par bindgen 0.71.1 via libgssapi-sys / cross-krb5 (feature kerberos, vs shlex 2.0.1 sur cc) ; revue avant 2027-01-19" },
+    { crate = "syn@2.0.119", reason = "doublon transitif tiré par des proc-macros encore sur syn 2 (zeroize_derive, tracing-attributes, delegate, enum_dispatch, curve25519-dalek-derive ; vs syn 3.0.10) ; revue avant 2027-01-19" },
+    { crate = "windows-sys@0.52.0", reason = "doublon transitif tiré par ring 0.17.14 (vs windows-sys 0.61.2) ; revue avant 2027-01-19" },
 ]
 
 [sources]

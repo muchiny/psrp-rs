@@ -81,7 +81,6 @@ impl DecodeBudget {
     }
 
     /// What the documents decoded so far were charged.
-    #[cfg(test)]
     pub(crate) fn used(&self) -> usize {
         usize::try_from(self.used).unwrap_or(usize::MAX)
     }
@@ -113,15 +112,13 @@ pub(crate) fn parse_clixml_within(xml: &str, budget: &mut DecodeBudget) -> Resul
     };
     state.note_referenced(cleaned)?;
     let mut out: Vec<PsValue> = Vec::new();
-    let mut buf = Vec::new();
 
     loop {
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| PsrpError::clixml(e.to_string()))?
-        {
+        match read_xml_event(&mut reader)? {
             Event::Start(e) => {
-                if let Some(value) = parse_element(&mut reader, &e, &mut state)? {
+                if e.name().as_ref() == "Objs" {
+                    parse_objs(&mut reader, &mut state, &mut out)?;
+                } else if let Some(value) = parse_element(&mut reader, &e, &mut state)? {
                     out.push(value);
                 }
             }
@@ -133,7 +130,6 @@ pub(crate) fn parse_clixml_within(xml: &str, budget: &mut DecodeBudget) -> Resul
             Event::Eof => break,
             _ => {}
         }
-        buf.clear();
     }
 
     // The copies kept for a later `<Ref>` are released with `state`.
@@ -172,7 +168,7 @@ const REF_BUDGET_PER_BYTE: u64 = 8;
 /// A length as a weight. `usize` fits `u64` on every supported target; the
 /// saturation only makes the conversion total, and a saturated weight just
 /// exhausts the budget sooner.
-fn weight_of_len(len: usize) -> u64 {
+pub(super) fn weight_of_len(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
@@ -191,7 +187,7 @@ fn ref_budget(xml_len: usize) -> u64 {
 /// forty bytes). What is refused is the product: a long list stored once and
 /// named by thousands of empty objects. The absolute bound on what a document
 /// decodes to is [`DecodeBudget`], which these copies are charged to as well.
-fn type_names_budget(xml_len: usize) -> u64 {
+pub(super) fn type_names_budget(xml_len: usize) -> u64 {
     REF_BUDGET_FLOOR.saturating_add(weight_of_len(xml_len).saturating_mul(REF_BUDGET_PER_BYTE))
 }
 
@@ -291,6 +287,10 @@ impl DecoderState {
         Ok(())
     }
 
+    fn remaining_decoded(&self) -> u64 {
+        self.decoded_limit.saturating_sub(self.decoded)
+    }
+
     /// [`charge_size`](Self::charge_size) for a copy this state keeps for
     /// itself (in `refs`, `type_names` or `referenced`): counted while the
     /// document is decoded, given back to the caller's budget at the end.
@@ -327,7 +327,7 @@ impl DecoderState {
 }
 
 /// What one [`PsValue`] takes inline, wherever it sits.
-fn node_size() -> u64 {
+pub(super) fn node_size() -> u64 {
     weight_of_len(std::mem::size_of::<PsValue>())
 }
 
@@ -337,7 +337,7 @@ const ENTRY_SIZE: u64 = 48;
 
 /// What `v` takes by itself: its node, and its text or bytes. The children
 /// of a container are not counted (they were when they were decoded).
-fn own_size(v: &PsValue) -> u64 {
+pub(super) fn own_size(v: &PsValue) -> u64 {
     let payload = match v {
         PsValue::String(s)
         | PsValue::Decimal(s)
@@ -356,12 +356,12 @@ fn own_size(v: &PsValue) -> u64 {
 }
 
 /// What a property named `name` costs, its value aside.
-fn entry_size(name: &str) -> u64 {
+pub(super) fn entry_size(name: &str) -> u64 {
     ENTRY_SIZE.saturating_add(weight_of_len(name.len()))
 }
 
 /// What a list of type names costs: each one's text and `String` header.
-fn type_names_size(names: &[String]) -> u64 {
+pub(super) fn type_names_size(names: &[String]) -> u64 {
     let header = weight_of_len(std::mem::size_of::<String>());
     names.iter().fold(0, |size: u64, name| {
         size.saturating_add(header)
@@ -394,7 +394,7 @@ fn deep_size(v: &PsValue) -> u64 {
 
 /// The weight of a list of type names, as [`measure`] counts it in an object:
 /// one per name, plus its length.
-fn type_names_weight(names: &[String]) -> u64 {
+pub(super) fn type_names_weight(names: &[String]) -> u64 {
     names.iter().fold(0, |weight: u64, name| {
         weight
             .saturating_add(weight_of_len(name.len()))
@@ -426,7 +426,7 @@ fn attributes<'a>(e: &'a BytesStart<'_>) -> impl Iterator<Item = Attribute<'a>> 
 /// `&`, `<`, `>`, `"`, `'` or a control character — and because the
 /// re-encoder escapes the result again, the damage compounds on every
 /// hop (`&lt;` becomes `&amp;lt;` becomes `&amp;amp;lt;` …).
-fn name_attr(e: &BytesStart) -> Result<Option<String>> {
+pub(super) fn name_attr(e: &BytesStart) -> Result<Option<String>> {
     for attr in attributes(e) {
         if attr.key.as_ref() == "N" {
             let unescaped = attr
@@ -439,7 +439,7 @@ fn name_attr(e: &BytesStart) -> Result<Option<String>> {
 }
 
 /// Read the `RefId="…"` attribute of an `<Obj>` / `<TN>`.
-fn ref_id_attr(e: &BytesStart) -> Result<Option<String>> {
+pub(super) fn ref_id_attr(e: &BytesStart) -> Result<Option<String>> {
     for attr in attributes(e) {
         if attr.key.as_ref() == "RefId" {
             let unescaped = attr
@@ -550,6 +550,86 @@ fn measure(v: &PsValue) -> (u64, u32) {
     }
 }
 
+#[inline(never)]
+pub(super) fn read_xml_event<'a>(reader: &mut Reader<&'a [u8]>) -> Result<Event<'a>> {
+    reader
+        .read_event()
+        .map_err(|e| PsrpError::clixml(e.to_string()))
+}
+
+#[inline(never)]
+pub(super) fn nesting_depth_error() -> PsrpError {
+    PsrpError::clixml(format!(
+        "CLIXML nested deeper than {MAX_NESTING_DEPTH} levels"
+    ))
+}
+
+#[inline(never)]
+pub(super) fn eof_error(msg: &'static str) -> PsrpError {
+    PsrpError::clixml(msg)
+}
+
+/// Unwrap a top-level `<Objs …>…</Objs>` CLIXML document wrapper, guarded by
+/// [`MAX_NESTING_DEPTH`] so nested `<Objs>` cannot overflow the stack.
+fn parse_objs(
+    reader: &mut Reader<&[u8]>,
+    state: &mut DecoderState,
+    out: &mut Vec<PsValue>,
+) -> Result<()> {
+    if state.depth >= MAX_NESTING_DEPTH {
+        return Err(nesting_depth_error());
+    }
+    state.depth = state.depth.saturating_add(1);
+    let result = parse_objs_inner(reader, state, out);
+    state.depth = state.depth.saturating_sub(1);
+    result
+}
+
+#[inline(never)]
+fn parse_objs_inner(
+    reader: &mut Reader<&[u8]>,
+    state: &mut DecoderState,
+    out: &mut Vec<PsValue>,
+) -> Result<()> {
+    loop {
+        match read_xml_event(reader)? {
+            Event::Start(e) => {
+                if e.name().as_ref() == "Objs" {
+                    parse_objs(reader, state, out)?;
+                } else if let Some(value) = parse_element(reader, &e, state)? {
+                    out.push(value);
+                }
+            }
+            Event::Empty(e) => {
+                if let Some(value) = parse_empty(&e, state)? {
+                    out.push(value);
+                }
+            }
+            Event::End(e) if e.name().as_ref() == "Objs" => break,
+            Event::Eof => return Err(eof_error("EOF inside <Objs>")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn parse_empty_obj(e: &BytesStart, state: &mut DecoderState) -> Result<Option<PsValue>> {
+    if state.depth >= MAX_NESTING_DEPTH {
+        return Err(nesting_depth_error());
+    }
+    let ref_id = ref_id_attr(e)?;
+    let value = PsValue::Object(PsObject::new());
+    state.charge_size(node_size())?;
+    if let Some(rid) = ref_id.filter(|r| state.referenced.contains(r)) {
+        state.charge(measure(&value).0)?;
+        state.charge_kept(deep_size(&value).saturating_add(entry_size(&rid)))?;
+        state.refs.insert(rid, value.clone());
+    }
+    Ok(Some(value))
+}
+
+#[inline(never)]
 fn parse_empty(e: &BytesStart, state: &mut DecoderState) -> Result<Option<PsValue>> {
     let value = match e.name().as_ref() {
         "Nil" => PsValue::Null,
@@ -557,11 +637,19 @@ fn parse_empty(e: &BytesStart, state: &mut DecoderState) -> Result<Option<PsValu
         "Ref" => return resolve_ref(e, state, 1).map(Some),
         "S" => PsValue::String(String::new()),
         // PowerShell normally writes an empty value self-closed
-        // (`<S N="x" />`, `<SBK N="x" />`: the .NET writer shortens an element
-        // with no content), and `<S></S>` only when its output buffer happens
-        // to flush before the end tag; both must decode.
+        // (`<S N="x" />`, `<SBK N="x" />`, `<BA N="x" />`, …: the .NET writer
+        // shortens an element with no content), and `<S></S>` only when its
+        // output buffer happens to flush before the end tag; both must decode.
         "SBK" | "SCT" => PsValue::ScriptBlock(String::new()),
-        // `<ToString />` and anything unknown.
+        "BA" => PsValue::Bytes(Vec::new()),
+        "SS" => PsValue::SecureString(String::new()),
+        "XD" => PsValue::Xml(String::new()),
+        "URI" => PsValue::Uri(String::new()),
+        "Version" => PsValue::Version(String::new()),
+        "DT" => PsValue::DateTime(String::new()),
+        "TS" => PsValue::Duration(String::new()),
+        "Obj" => return parse_empty_obj(e, state),
+        // `<ToString />` at top level and anything unknown.
         _ => return Ok(None),
     };
     // Six bytes of XML are one value in memory: this is where a document of
@@ -582,6 +670,7 @@ fn or_null(slot: Option<PsValue>, state: &mut DecoderState) -> Result<PsValue> {
 
 /// Add a property to `obj`, charging what its entry costs besides the value
 /// (already charged when it was decoded).
+#[inline(never)]
 fn insert_property(
     obj: &mut PsObject,
     name: String,
@@ -600,35 +689,67 @@ fn insert_property(
 /// stored once and named by thousands of empty objects used to cost the
 /// product of the two, with nothing counted (45 KiB of XML for two million
 /// strings).
-fn apply_type_names_ref(
-    obj: &mut PsObject,
-    rid: Option<String>,
-    state: &mut DecoderState,
+/// Budget-tracking hooks shared by the tree and graph CLIXML decoders when
+/// resolving `<TNRef RefId="…"/>`.
+pub(crate) trait TypeNameRefState {
+    fn type_names(&self) -> &HashMap<String, Vec<String>>;
+    fn charge_type_names(&mut self, weight: u64) -> Result<()>;
+    fn charge_decoded_size(&mut self, bytes: u64) -> Result<()>;
+}
+
+impl TypeNameRefState for DecoderState {
+    fn type_names(&self) -> &HashMap<String, Vec<String>> {
+        &self.type_names
+    }
+    fn charge_type_names(&mut self, weight: u64) -> Result<()> {
+        self.charge_names(weight)
+    }
+    fn charge_decoded_size(&mut self, bytes: u64) -> Result<()> {
+        self.charge_size(bytes)
+    }
+}
+
+/// Shared `<TNRef>` lookup + pre-copy budget charging used by both the
+/// tree decoder and the graph decoder.
+pub(crate) fn apply_type_names_ref_into<S: TypeNameRefState>(
+    target: &mut Vec<String>,
+    rid: Option<&str>,
+    state: &mut S,
 ) -> Result<()> {
     let Some(rid) = rid else {
         return Ok(());
     };
     let Some((weight, size)) = state
-        .type_names
-        .get(&rid)
+        .type_names()
+        .get(rid)
         .map(|names| (type_names_weight(names), type_names_size(names)))
     else {
         return Ok(());
     };
-    state.charge_names(weight)?;
-    state.charge_size(size)?;
-    if let Some(names) = state.type_names.get(&rid) {
-        obj.type_names.clone_from(names);
+    state.charge_type_names(weight)?;
+    state.charge_decoded_size(size)?;
+    if let Some(names) = state.type_names().get(rid) {
+        target.clone_from(names);
     }
     Ok(())
 }
 
-fn parse_int<T>(reader: &mut Reader<&[u8]>, closing: &str) -> Result<T>
+/// Apply a `<TNRef RefId="…"/>` to `obj`, charging both the name budget
+/// and the decoded-size budget before copying the cached list.
+fn apply_type_names_ref(
+    obj: &mut PsObject,
+    rid: Option<String>,
+    state: &mut DecoderState,
+) -> Result<()> {
+    apply_type_names_ref_into(&mut obj.type_names, rid.as_deref(), state)
+}
+
+fn parse_int<T>(reader: &mut Reader<&[u8]>, closing: &str, max_bytes: u64) -> Result<T>
 where
     T: std::str::FromStr,
     <T as std::str::FromStr>::Err: std::fmt::Display,
 {
-    let text = read_text(reader, closing)?;
+    let text = read_text_bounded(reader, closing, max_bytes)?;
     text.trim()
         .parse::<T>()
         .map_err(|err| PsrpError::clixml(format!("{closing}: {err}")))
@@ -637,10 +758,27 @@ where
 fn parse_float(s: &str) -> std::result::Result<f64, String> {
     match s {
         "NaN" => Ok(f64::NAN),
-        "Infinity" => Ok(f64::INFINITY),
-        "-Infinity" => Ok(f64::NEG_INFINITY),
+        "INF" | "Infinity" => Ok(f64::INFINITY),
+        "-INF" | "-Infinity" => Ok(f64::NEG_INFINITY),
         other => other.parse::<f64>().map_err(|e| e.to_string()),
     }
+}
+
+#[inline(never)]
+fn charge_parsed_element(
+    tag: &str,
+    value: Option<PsValue>,
+    state: &mut DecoderState,
+) -> Result<Option<PsValue>> {
+    // Every value is charged here, by itself: what a container holds was
+    // charged as it was decoded. A `<Ref>` is the exception, `resolve_ref`
+    // charged its whole copy.
+    if let Some(value) = &value
+        && tag != "Ref"
+    {
+        state.charge_size(own_size(value))?;
+    }
+    Ok(value)
 }
 
 /// Depth-guarded entry point for element parsing.
@@ -649,46 +787,82 @@ fn parse_float(s: &str) -> std::result::Result<f64, String> {
 /// (`parse_element` → `parse_obj_body` → `parse_member_set` /
 /// `parse_list` / `parse_dict` → `parse_element`), so one counter is
 /// enough to bound them all.
+///
+/// Non-recursive arms live in `#[inline(never)]` helpers so debug and
+/// coverage-instrumented builds keep each recursive stack frame small
+/// enough to handle [`MAX_NESTING_DEPTH`] levels inside a 2 MiB stack.
 fn parse_element(
     reader: &mut Reader<&[u8]>,
     e: &BytesStart,
     state: &mut DecoderState,
 ) -> Result<Option<PsValue>> {
     if state.depth >= MAX_NESTING_DEPTH {
-        return Err(PsrpError::clixml(format!(
-            "CLIXML nested deeper than {MAX_NESTING_DEPTH} levels"
-        )));
+        return Err(nesting_depth_error());
     }
     // The guard above keeps `depth` below MAX_NESTING_DEPTH, so neither step
     // can saturate; saturating ops just keep the arithmetic total.
     state.depth = state.depth.saturating_add(1);
-    let result = parse_element_inner(reader, e, state);
+    let result = match e.name().as_ref() {
+        "Obj" => parse_obj_element(reader, e, state),
+        "Ref" => parse_ref_element(reader, e, state),
+        _ => parse_scalar_element(reader, e, state.remaining_decoded()),
+    };
     state.depth = state.depth.saturating_sub(1);
-    let value = result?;
-    // Every value is charged here, by itself: what a container holds was
-    // charged as it was decoded. A `<Ref>` is the exception, `resolve_ref`
-    // charged its whole copy.
-    if let Some(value) = &value
-        && e.name().as_ref() != "Ref"
-    {
-        state.charge_size(own_size(value))?;
-    }
-    Ok(value)
+    charge_parsed_element(e.name().as_ref(), result?, state)
 }
 
-fn parse_element_inner(
+fn parse_obj_element(
     reader: &mut Reader<&[u8]>,
     e: &BytesStart,
     state: &mut DecoderState,
 ) -> Result<Option<PsValue>> {
-    let tag = e.name().as_ref().to_string();
-    match tag.as_str() {
+    let ref_id = ref_id_attr(e)?;
+    let obj = parse_obj_body(reader, state)?;
+    register_obj_ref(ref_id, obj, state)
+}
+
+#[inline(never)]
+fn register_obj_ref(
+    ref_id: Option<String>,
+    obj: PsObject,
+    state: &mut DecoderState,
+) -> Result<Option<PsValue>> {
+    let value = PsValue::Object(obj);
+    if let Some(rid) = ref_id.filter(|r| state.referenced.contains(r)) {
+        // A kept copy is memory too: it is charged like the others,
+        // with the id it is kept under.
+        state.charge(measure(&value).0)?;
+        state.charge_kept(deep_size(&value).saturating_add(entry_size(&rid)))?;
+        state.refs.insert(rid, value.clone());
+    }
+    Ok(Some(value))
+}
+
+#[inline(never)]
+fn parse_ref_element(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+    state: &mut DecoderState,
+) -> Result<Option<PsValue>> {
+    // The self-closed form is `parse_empty`'s; this is `<Ref ..>…</Ref>`.
+    let value = resolve_ref(e, state, 0)?;
+    skip_to_end(reader)?;
+    Ok(Some(value))
+}
+
+#[inline(never)]
+pub(super) fn parse_scalar_element(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+    max_bytes: u64,
+) -> Result<Option<PsValue>> {
+    match e.name().as_ref() {
         "S" => {
-            let text = read_text(reader, "S")?;
+            let text = read_text_bounded(reader, "S", max_bytes)?;
             Ok(Some(PsValue::String(text)))
         }
         "I32" => {
-            let text = read_text(reader, "I32")?;
+            let text = read_text_bounded(reader, "I32", max_bytes)?;
             let v = text
                 .trim()
                 .parse::<i32>()
@@ -696,7 +870,7 @@ fn parse_element_inner(
             Ok(Some(PsValue::I32(v)))
         }
         "I64" => {
-            let text = read_text(reader, "I64")?;
+            let text = read_text_bounded(reader, "I64", max_bytes)?;
             let v = text
                 .trim()
                 .parse::<i64>()
@@ -704,7 +878,7 @@ fn parse_element_inner(
             Ok(Some(PsValue::I64(v)))
         }
         "B" => {
-            let text = read_text(reader, "B")?;
+            let text = read_text_bounded(reader, "B", max_bytes)?;
             let v = match text.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" => true,
                 "false" | "0" => false,
@@ -713,13 +887,13 @@ fn parse_element_inner(
             Ok(Some(PsValue::Bool(v)))
         }
         "Db" => {
-            let text = read_text(reader, "Db")?;
+            let text = read_text_bounded(reader, "Db", max_bytes)?;
             let v =
                 parse_float(text.trim()).map_err(|err| PsrpError::clixml(format!("Db: {err}")))?;
             Ok(Some(PsValue::Double(v)))
         }
         "Sg" => {
-            let text = read_text(reader, "Sg")?;
+            let text = read_text_bounded(reader, "Sg", max_bytes)?;
             let v =
                 parse_float(text.trim()).map_err(|err| PsrpError::clixml(format!("Sg: {err}")))?;
             // `f64` -> `f32` has no `From`/`TryFrom`; rounding to the nearest
@@ -731,18 +905,18 @@ fn parse_element_inner(
             let narrowed = v as f32;
             Ok(Some(PsValue::F32(narrowed)))
         }
-        "SB" => Ok(Some(PsValue::I8(parse_int(reader, "SB")?))),
-        "By" => Ok(Some(PsValue::U8(parse_int(reader, "By")?))),
-        "I16" => Ok(Some(PsValue::I16(parse_int(reader, "I16")?))),
-        "U16" => Ok(Some(PsValue::U16(parse_int(reader, "U16")?))),
-        "U32" => Ok(Some(PsValue::U32(parse_int(reader, "U32")?))),
-        "U64" => Ok(Some(PsValue::U64(parse_int(reader, "U64")?))),
+        "SB" => Ok(Some(PsValue::I8(parse_int(reader, "SB", max_bytes)?))),
+        "By" => Ok(Some(PsValue::U8(parse_int(reader, "By", max_bytes)?))),
+        "I16" => Ok(Some(PsValue::I16(parse_int(reader, "I16", max_bytes)?))),
+        "U16" => Ok(Some(PsValue::U16(parse_int(reader, "U16", max_bytes)?))),
+        "U32" => Ok(Some(PsValue::U32(parse_int(reader, "U32", max_bytes)?))),
+        "U64" => Ok(Some(PsValue::U64(parse_int(reader, "U64", max_bytes)?))),
         "D" => {
-            let text = read_text(reader, "D")?;
+            let text = read_text_bounded(reader, "D", max_bytes)?;
             Ok(Some(PsValue::Decimal(text.trim().to_string())))
         }
         "C" => {
-            let text = read_text(reader, "C")?;
+            let text = read_text_bounded(reader, "C", max_bytes)?;
             // A `[char]` is one UTF-16 code unit on the wire
             // (`XmlConvert.ToString((UInt16)c)`), so half of an emoji comes
             // as `<C>55357</C>`: a surrogate is no `char`, and one of them
@@ -759,69 +933,47 @@ fn parse_element_inner(
             )))
         }
         "BA" => {
-            let text = read_text(reader, "BA")?;
+            let text = read_text_bounded(reader, "BA", max_bytes)?;
             let bytes = super::encode::base64_decode(text.trim())
                 .ok_or_else(|| PsrpError::clixml("BA: invalid base64".to_string()))?;
             Ok(Some(PsValue::Bytes(bytes)))
         }
         "DT" => {
-            let text = read_text(reader, "DT")?;
+            let text = read_text_bounded(reader, "DT", max_bytes)?;
             Ok(Some(PsValue::DateTime(text)))
         }
         "TS" => {
-            let text = read_text(reader, "TS")?;
+            let text = read_text_bounded(reader, "TS", max_bytes)?;
             Ok(Some(PsValue::Duration(text)))
         }
         "G" => {
-            let text = read_text(reader, "G")?;
+            let text = read_text_bounded(reader, "G", max_bytes)?;
             let uuid = uuid::Uuid::parse_str(text.trim())
                 .map_err(|err| PsrpError::clixml(format!("G: {err}")))?;
             Ok(Some(PsValue::Guid(uuid)))
         }
         "Version" => {
-            let text = read_text(reader, "Version")?;
+            let text = read_text_bounded(reader, "Version", max_bytes)?;
             Ok(Some(PsValue::Version(text)))
         }
         "URI" => {
-            let text = read_text(reader, "URI")?;
+            let text = read_text_bounded(reader, "URI", max_bytes)?;
             Ok(Some(PsValue::Uri(text)))
         }
         "XD" => {
-            let text = read_text(reader, "XD")?;
+            let text = read_text_bounded(reader, "XD", max_bytes)?;
             Ok(Some(PsValue::Xml(text)))
         }
         // `SBK` is PowerShell's tag (MS-PSRP 2.2.5.1.23). `SCT` was never
         // one: it is what psrp-rs itself used to write, still accepted so
         // that such output decodes.
-        "SBK" | "SCT" => {
-            let text = read_text(reader, &tag)?;
+        tag @ ("SBK" | "SCT") => {
+            let text = read_text_bounded(reader, tag, max_bytes)?;
             Ok(Some(PsValue::ScriptBlock(text)))
         }
         "SS" => {
-            let text = read_text(reader, "SS")?;
+            let text = read_text_bounded(reader, "SS", max_bytes)?;
             Ok(Some(PsValue::SecureString(text)))
-        }
-        "Obj" => {
-            let ref_id = ref_id_attr(e)?;
-            let obj = parse_obj_body(reader, state)?;
-            let value = PsValue::Object(obj);
-            if let Some(rid) = ref_id.filter(|r| state.referenced.contains(r)) {
-                // A kept copy is memory too: it is charged like the others,
-                // with the id it is kept under.
-                state.charge(measure(&value).0)?;
-                state.charge_kept(deep_size(&value).saturating_add(entry_size(&rid)))?;
-                state.refs.insert(rid, value.clone());
-            }
-            // Flatten: if the object has no properties and no type names
-            // but its inline LST/DCT was captured elsewhere we still report
-            // the object as-is. Otherwise the caller uses `properties()`.
-            Ok(Some(value))
-        }
-        "Ref" => {
-            // The self-closed form is `parse_empty`'s; this is `<Ref ..>…</Ref>`.
-            let value = resolve_ref(e, state, 0)?;
-            skip_to_end(reader)?;
-            Ok(Some(value))
         }
         _ => {
             // Unknown top-level element — skip.
@@ -831,120 +983,196 @@ fn parse_element_inner(
     }
 }
 
+#[inline(never)]
+fn parse_obj_tn(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+    obj: &mut PsObject,
+    state: &mut DecoderState,
+) -> Result<()> {
+    let rid = ref_id_attr(e)?;
+    let names = parse_type_names_bounded(reader, &mut state.decoded, state.decoded_limit)?;
+    if let Some(rid) = rid {
+        let size = type_names_size(&names);
+        state.charge_kept(size.saturating_add(entry_size(&rid)))?;
+        state.type_names.insert(rid, names.clone());
+    }
+    obj.type_names = names;
+    Ok(())
+}
+
+#[inline(never)]
+fn parse_obj_tn_ref(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+    obj: &mut PsObject,
+    state: &mut DecoderState,
+) -> Result<()> {
+    let rid = ref_ref_id_attr(e)?;
+    skip_to_end(reader)?;
+    apply_type_names_ref(obj, rid, state)
+}
+
+#[inline(never)]
+fn parse_obj_to_string(
+    reader: &mut Reader<&[u8]>,
+    obj: &mut PsObject,
+    state: &DecoderState,
+) -> Result<()> {
+    let text = read_text_bounded(reader, "ToString", state.remaining_decoded())?;
+    obj.to_string = Some(text);
+    Ok(())
+}
+
+#[inline(never)]
+fn parse_obj_empty(
+    e: &BytesStart,
+    obj: &mut PsObject,
+    embedded: &mut Option<PsValue>,
+    state: &mut DecoderState,
+) -> Result<()> {
+    match e.name().as_ref() {
+        "TNRef" => {
+            let rid = ref_ref_id_attr(e)?;
+            apply_type_names_ref(obj, rid, state)?;
+        }
+        "ToString" => {
+            obj.to_string = Some(String::new());
+        }
+        "LST" | "IE" | "QUE" | "STK" => {
+            state.charge_size(node_size())?;
+            *embedded = Some(PsValue::List(Vec::new()));
+        }
+        "DCT" => {
+            state.charge_size(node_size())?;
+            *embedded = Some(PsValue::Dict(Vec::new()));
+        }
+        "Nil" => {}
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_obj_list(
+    reader: &mut Reader<&[u8]>,
+    state: &mut DecoderState,
+    closing_tag: &str,
+    embedded: &mut Option<PsValue>,
+) -> Result<()> {
+    let items = parse_list(reader, state, closing_tag)?;
+    state.charge_size(node_size())?;
+    *embedded = Some(PsValue::List(items));
+    Ok(())
+}
+
+fn parse_obj_dict(
+    reader: &mut Reader<&[u8]>,
+    state: &mut DecoderState,
+    embedded: &mut Option<PsValue>,
+) -> Result<()> {
+    let entries = parse_dict(reader, state)?;
+    state.charge_size(node_size())?;
+    *embedded = Some(PsValue::Dict(entries));
+    Ok(())
+}
+
+fn parse_obj_embedded_element(
+    reader: &mut Reader<&[u8]>,
+    e: &BytesStart,
+    embedded: &mut Option<PsValue>,
+    state: &mut DecoderState,
+) -> Result<()> {
+    if let Some(value) = parse_element(reader, e, state)? {
+        embedded.get_or_insert(value);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn finalize_obj_embedded(
+    obj: &mut PsObject,
+    embedded: Option<PsValue>,
+    state: &mut DecoderState,
+) -> Result<()> {
+    // If the object carried an embedded LST / DCT / scalar (e.g. a
+    // collection or .NET enum, even when extended with `<MS>`/`<Props>`
+    // NoteProperties), expose it under the synthetic property name "_value"
+    // unless `<MS>`/`<Props>` already defined an explicit "_value" property.
+    if let Some(v) = embedded
+        && !obj.properties.contains_key("_value")
+    {
+        insert_property(obj, "_value".into(), v, state)?;
+    }
+    Ok(())
+}
+
 fn parse_obj_body(reader: &mut Reader<&[u8]>, state: &mut DecoderState) -> Result<PsObject> {
     let mut obj = PsObject::new();
-    let mut buf = Vec::new();
     let mut embedded: Option<PsValue> = None;
     loop {
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| PsrpError::clixml(e.to_string()))?
-        {
+        match read_xml_event(reader)? {
             Event::Start(e) => match e.name().as_ref() {
-                "MS" | "Props" => {
-                    parse_member_set(reader, state, &mut obj, e.name().as_ref().to_string())?;
+                tag @ ("MS" | "Props") => parse_member_set(reader, state, &mut obj, tag)?,
+                "TN" => parse_obj_tn(reader, &e, &mut obj, state)?,
+                "TNRef" => parse_obj_tn_ref(reader, &e, &mut obj, state)?,
+                "ToString" => parse_obj_to_string(reader, &mut obj, state)?,
+                tag @ ("LST" | "IE" | "QUE" | "STK") => {
+                    parse_obj_list(reader, state, tag, &mut embedded)?;
                 }
-                "TN" => {
-                    let rid = ref_id_attr(&e)?;
-                    let names = parse_type_names(reader)?;
-                    let size = type_names_size(&names);
-                    state.charge_size(size)?;
-                    if let Some(rid) = rid {
-                        state.charge_kept(size.saturating_add(entry_size(&rid)))?;
-                        state.type_names.insert(rid, names.clone());
-                    }
-                    obj.type_names = names;
-                }
-                "TNRef" => {
-                    let rid = ref_ref_id_attr(&e)?;
-                    skip_to_end(reader)?;
-                    apply_type_names_ref(&mut obj, rid, state)?;
-                }
-                "LST" | "IE" | "QUE" | "STK" => {
-                    let items = parse_list(reader, state, e.name().as_ref().to_string())?;
-                    state.charge_size(node_size())?;
-                    embedded = Some(PsValue::List(items));
-                }
-                "DCT" => {
-                    let entries = parse_dict(reader, state)?;
-                    state.charge_size(node_size())?;
-                    embedded = Some(PsValue::Dict(entries));
-                }
+                "DCT" => parse_obj_dict(reader, state, &mut embedded)?,
                 // A nameless scalar child: the number of a .NET enum
                 // (`<TN>…System.Enum…</TN><ToString>Monday</ToString>
                 // <I32>1</I32>`). Anything else unknown is skipped.
-                _ => {
-                    if let Some(value) = parse_element(reader, &e, state)? {
-                        embedded.get_or_insert(value);
-                    }
-                }
+                _ => parse_obj_embedded_element(reader, &e, &mut embedded, state)?,
             },
-            Event::Empty(e) => match e.name().as_ref() {
-                "TNRef" => {
-                    let rid = ref_ref_id_attr(&e)?;
-                    apply_type_names_ref(&mut obj, rid, state)?;
-                }
-                "ToString" | "Nil" => {}
-                _ => {}
-            },
+            Event::Empty(e) => parse_obj_empty(&e, &mut obj, &mut embedded, state)?,
             Event::End(e) if e.name().as_ref() == "Obj" => break,
-            Event::Eof => {
-                return Err(PsrpError::clixml("unexpected EOF inside <Obj>"));
-            }
+            Event::Eof => return Err(eof_error("unexpected EOF inside <Obj>")),
             _ => {}
         }
-        buf.clear();
     }
 
-    // If the object had no <MS> but contained an embedded LST / DCT / scalar,
-    // expose it under the synthetic property name "_value" so callers can
-    // still retrieve it easily.
-    if let Some(v) = embedded
-        && obj.properties.is_empty()
-    {
-        insert_property(&mut obj, "_value".into(), v, state)?;
-    }
-
+    finalize_obj_embedded(&mut obj, embedded, state)?;
     Ok(obj)
+}
+
+#[inline(never)]
+fn parse_member_set_empty(
+    e: &BytesStart,
+    state: &mut DecoderState,
+    obj: &mut PsObject,
+) -> Result<()> {
+    if e.name().as_ref() == "Nil" {
+        if let Some(name) = name_attr(e)? {
+            state.charge_size(node_size())?;
+            insert_property(obj, name, PsValue::Null, state)?;
+        }
+    } else if let Some(v) = parse_empty(e, state)? {
+        let name = name_attr(e)?.unwrap_or_default();
+        insert_property(obj, name, v, state)?;
+    }
+    Ok(())
 }
 
 fn parse_member_set(
     reader: &mut Reader<&[u8]>,
     state: &mut DecoderState,
     obj: &mut PsObject,
-    closing_tag: String,
+    closing_tag: &str,
 ) -> Result<()> {
-    let mut buf = Vec::new();
     loop {
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| PsrpError::clixml(e.to_string()))?
-        {
+        match read_xml_event(reader)? {
             Event::Start(e) => {
                 let name = name_attr(&e)?.unwrap_or_default();
                 if let Some(v) = parse_element(reader, &e, state)? {
                     insert_property(obj, name, v, state)?;
                 }
             }
-            Event::Empty(e) => match e.name().as_ref() {
-                "Nil" => {
-                    if let Some(name) = name_attr(&e)? {
-                        state.charge_size(node_size())?;
-                        insert_property(obj, name, PsValue::Null, state)?;
-                    }
-                }
-                _ => {
-                    if let Some(v) = parse_empty(&e, state)? {
-                        let name = name_attr(&e)?.unwrap_or_default();
-                        insert_property(obj, name, v, state)?;
-                    }
-                }
-            },
-            Event::End(e) if e.name().as_ref() == closing_tag.as_str() => break,
-            Event::Eof => return Err(PsrpError::clixml("EOF inside member set")),
+            Event::Empty(e) => parse_member_set_empty(&e, state, obj)?,
+            Event::End(e) if e.name().as_ref() == closing_tag => break,
+            Event::Eof => return Err(eof_error("EOF inside member set")),
             _ => {}
         }
-        buf.clear();
     }
     Ok(())
 }
@@ -952,15 +1180,11 @@ fn parse_member_set(
 fn parse_list(
     reader: &mut Reader<&[u8]>,
     state: &mut DecoderState,
-    closing_tag: String,
+    closing_tag: &str,
 ) -> Result<Vec<PsValue>> {
     let mut items = Vec::new();
-    let mut buf = Vec::new();
     loop {
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| PsrpError::clixml(e.to_string()))?
-        {
+        match read_xml_event(reader)? {
             Event::Start(e) => {
                 if let Some(v) = parse_element(reader, &e, state)? {
                     items.push(v);
@@ -971,11 +1195,10 @@ fn parse_list(
                     items.push(v);
                 }
             }
-            Event::End(e) if e.name().as_ref() == closing_tag.as_str() => break,
-            Event::Eof => return Err(PsrpError::clixml("EOF inside list")),
+            Event::End(e) if e.name().as_ref() == closing_tag => break,
+            Event::Eof => return Err(eof_error("EOF inside list")),
             _ => {}
         }
-        buf.clear();
     }
     Ok(items)
 }
@@ -985,23 +1208,35 @@ fn parse_dict(
     state: &mut DecoderState,
 ) -> Result<Vec<(PsValue, PsValue)>> {
     let mut entries = Vec::new();
-    let mut buf = Vec::new();
     loop {
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| PsrpError::clixml(e.to_string()))?
-        {
+        match read_xml_event(reader)? {
             Event::Start(e) if e.name().as_ref() == "En" => {
                 let (k, v) = parse_dict_entry(reader, state)?;
                 entries.push((k, v));
             }
             Event::End(e) if e.name().as_ref() == "DCT" => break,
-            Event::Eof => return Err(PsrpError::clixml("EOF inside <DCT>")),
+            Event::Eof => return Err(eof_error("EOF inside <DCT>")),
             _ => {}
         }
-        buf.clear();
     }
     Ok(entries)
+}
+
+#[inline(never)]
+fn parse_dict_entry_empty(
+    e: &BytesStart,
+    state: &mut DecoderState,
+    key: &mut Option<PsValue>,
+    val: &mut Option<PsValue>,
+) -> Result<()> {
+    if let Some(v) = parse_empty(e, state)? {
+        match name_attr(e)?.unwrap_or_default().as_str() {
+            "Key" => *key = Some(v),
+            "Value" => *val = Some(v),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn parse_dict_entry(
@@ -1010,12 +1245,8 @@ fn parse_dict_entry(
 ) -> Result<(PsValue, PsValue)> {
     let mut key = None;
     let mut val = None;
-    let mut buf = Vec::new();
     loop {
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| PsrpError::clixml(e.to_string()))?
-        {
+        match read_xml_event(reader)? {
             Event::Start(e) => {
                 let name = name_attr(&e)?.unwrap_or_default();
                 if let Some(v) = parse_element(reader, &e, state)? {
@@ -1026,26 +1257,22 @@ fn parse_dict_entry(
                     }
                 }
             }
-            Event::Empty(e) => {
-                if let Some(v) = parse_empty(&e, state)? {
-                    match name_attr(&e)?.unwrap_or_default().as_str() {
-                        "Key" => key = Some(v),
-                        "Value" => val = Some(v),
-                        _ => {}
-                    }
-                }
-            }
+            Event::Empty(e) => parse_dict_entry_empty(&e, state, &mut key, &mut val)?,
             Event::End(e) if e.name().as_ref() == "En" => break,
-            Event::Eof => return Err(PsrpError::clixml("EOF inside <En>")),
+            Event::Eof => return Err(eof_error("EOF inside <En>")),
             _ => {}
         }
-        buf.clear();
     }
     // An `<En></En>` is nine bytes of XML and two values in memory.
     Ok((or_null(key, state)?, or_null(val, state)?))
 }
 
-fn parse_type_names(reader: &mut Reader<&[u8]>) -> Result<Vec<String>> {
+pub(super) fn parse_type_names_bounded(
+    reader: &mut Reader<&[u8]>,
+    decoded: &mut u64,
+    decoded_limit: u64,
+) -> Result<Vec<String>> {
+    let header = weight_of_len(std::mem::size_of::<String>());
     let mut out = Vec::new();
     let mut buf = Vec::new();
     loop {
@@ -1054,8 +1281,27 @@ fn parse_type_names(reader: &mut Reader<&[u8]>) -> Result<Vec<String>> {
             .map_err(|e| PsrpError::clixml(e.to_string()))?
         {
             Event::Start(e) if e.name().as_ref() == "T" => {
-                let text = read_text(reader, "T")?;
+                let remaining = decoded_limit.saturating_sub(*decoded);
+                let text = read_text_bounded(reader, "T", remaining)?;
+                let item_cost = header.saturating_add(weight_of_len(text.len()));
+                let next = decoded.saturating_add(item_cost);
+                if next > decoded_limit {
+                    return Err(PsrpError::clixml(format!(
+                        "CLIXML decodes to more than the {decoded_limit}-byte limit"
+                    )));
+                }
+                *decoded = next;
                 out.push(text);
+            }
+            Event::Empty(e) if e.name().as_ref() == "T" => {
+                let next = decoded.saturating_add(header);
+                if next > decoded_limit {
+                    return Err(PsrpError::clixml(format!(
+                        "CLIXML decodes to more than the {decoded_limit}-byte limit"
+                    )));
+                }
+                *decoded = next;
+                out.push(String::new());
             }
             Event::End(e) if e.name().as_ref() == "TN" => break,
             Event::Eof => return Err(PsrpError::clixml("EOF inside <TN>")),
@@ -1066,7 +1312,16 @@ fn parse_type_names(reader: &mut Reader<&[u8]>) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<String> {
+/// Read element text up to `</closing>`, bounding raw buffered text by
+/// `max_bytes * 7 + 64` (accounting for worst-case 7-byte `_xHHHH_` escapes
+/// and base64 whitespace) so a hostile 100 MiB text node fails immediately
+/// under a tight decode budget rather than allocating the whole payload first.
+pub(super) fn read_text_bounded(
+    reader: &mut Reader<&[u8]>,
+    closing: &str,
+    max_bytes: u64,
+) -> Result<String> {
+    let raw_cap = max_bytes.saturating_mul(7).saturating_add(64);
     let mut out = String::new();
     let mut buf = Vec::new();
     loop {
@@ -1075,6 +1330,11 @@ fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<String> {
             .map_err(|e| PsrpError::clixml(e.to_string()))?
         {
             Event::Text(t) => {
+                if weight_of_len(out.len().saturating_add(t.len())) > raw_cap {
+                    return Err(PsrpError::clixml(format!(
+                        "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                    )));
+                }
                 out.push_str(&t);
             }
             Event::GeneralRef(r) => {
@@ -1082,11 +1342,23 @@ fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<String> {
                     .resolve_char_ref()
                     .map_err(|e| PsrpError::clixml(e.to_string()))?
                 {
+                    if weight_of_len(out.len().saturating_add(c.len_utf8())) > raw_cap {
+                        return Err(PsrpError::clixml(format!(
+                            "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                        )));
+                    }
                     out.push(c);
                 } else {
                     let name: &str = r.as_ref();
                     match quick_xml::escape::resolve_predefined_entity(name) {
-                        Some(s) => out.push_str(s),
+                        Some(s) => {
+                            if weight_of_len(out.len().saturating_add(s.len())) > raw_cap {
+                                return Err(PsrpError::clixml(format!(
+                                    "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                                )));
+                            }
+                            out.push_str(s);
+                        }
                         None => {
                             return Err(PsrpError::clixml(format!(
                                 "unknown entity reference &{name};"
@@ -1096,7 +1368,13 @@ fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<String> {
                 }
             }
             Event::CData(c) => {
-                out.push_str(c.as_ref());
+                let s = c.as_ref();
+                if weight_of_len(out.len().saturating_add(s.len())) > raw_cap {
+                    return Err(PsrpError::clixml(format!(
+                        "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                    )));
+                }
+                out.push_str(s);
             }
             Event::End(e) if e.name().as_ref() == closing => break,
             Event::Eof => {
@@ -1115,7 +1393,7 @@ fn read_text(reader: &mut Reader<&[u8]>, closing: &str) -> Result<String> {
 /// elements, so it must stay bounded by the input size rather than by
 /// the stack. The counter saturates instead of wrapping so that a
 /// pathologically long run of start tags cannot overflow it.
-fn skip_to_end(reader: &mut Reader<&[u8]>) -> Result<()> {
+pub(super) fn skip_to_end(reader: &mut Reader<&[u8]>) -> Result<()> {
     let mut depth: usize = 1;
     let mut buf = Vec::new();
     loop {
@@ -2275,6 +2553,7 @@ mod tests {
             panic!("expected one object, got {got:?}");
         };
         assert_eq!(o.get("_value"), Some(&PsValue::I32(3)));
+        assert_eq!(o.to_string.as_deref(), Some("ReadOnly, Hidden"));
         assert_eq!(o.type_names[0], "System.IO.FileAttributes");
         assert_eq!(o.type_names[1], "System.Enum");
     }
@@ -2326,17 +2605,167 @@ mod tests {
         );
     }
 
-    /// An object that has properties keeps them: the nameless child only
-    /// fills `_value` when there is no member set (as for `<LST>`).
+    /// An object with both `<MS>`/`<Props>` and an embedded collection or
+    /// enum keeps both (PowerShell objects with `Add-Member` NoteProperties),
+    /// while an explicit `"_value"` property in `<MS>` wins over a nameless
+    /// child.
     #[test]
-    fn a_member_set_wins_over_a_nameless_scalar() {
+    fn embedded_value_and_member_set_coexist_unless_value_is_explicit() {
         let xml = r#"<Obj RefId="0"><MS><S N="a">x</S></MS><I32>5</I32></Obj>"#;
         let got = parse_clixml(xml).unwrap();
         let [PsValue::Object(o)] = got.as_slice() else {
             panic!("{got:?}");
         };
         assert_eq!(o.get("a"), Some(&PsValue::String("x".into())));
-        assert!(o.get("_value").is_none());
+        assert_eq!(o.get("_value"), Some(&PsValue::I32(5)));
+
+        // Collection (`<LST>` / `<DCT>`) extended with `<MS>` NoteProperties.
+        let xml =
+            r#"<Obj RefId="0"><LST><I32>1</I32><I32>2</I32></LST><MS><S N="Tag">hi</S></MS></Obj>"#;
+        let got = parse_clixml(xml).unwrap();
+        let [PsValue::Object(o)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert_eq!(o.get("Tag"), Some(&PsValue::String("hi".into())));
+        assert_eq!(
+            o.get("_value"),
+            Some(&PsValue::List(vec![PsValue::I32(1), PsValue::I32(2)]))
+        );
+
+        // An explicit `_value` in `<MS>` is not overwritten by a nameless child.
+        let xml = r#"<Obj RefId="0"><MS><S N="_value">explicit</S></MS><I32>5</I32></Obj>"#;
+        let got = parse_clixml(xml).unwrap();
+        let [PsValue::Object(o)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert_eq!(o.get("_value"), Some(&PsValue::String("explicit".into())));
+    }
+
+    #[test]
+    fn to_string_is_decoded_unescaped_and_charged() {
+        let xml = r#"<Obj RefId="0"><ToString>a&amp;b_x000D_c</ToString><MS><I32 N="n">1</I32></MS></Obj>"#;
+        let (got, used) = within(xml, 10_000);
+        let got = got.unwrap();
+        let [PsValue::Object(o)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert_eq!(o.to_string.as_deref(), Some("a&b\rc"));
+        assert_eq!(used, 2 * node() + ENTRY_SIZE + 1 + 5);
+        // One byte less than `used` rejects the document.
+        let (over, _) = within(xml, used - 1);
+        assert!(over.is_err());
+
+        // Self-closed `<ToString/>` yields `Some("")`.
+        let got = parse_clixml(r#"<Obj RefId="0"><ToString/></Obj>"#).unwrap();
+        let [PsValue::Object(o)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert_eq!(o.to_string.as_deref(), Some(""));
+
+        // `ps_enum` round-trips including `to_string`.
+        let en = super::super::encode::ps_enum("System.DayOfWeek", "Friday", 5);
+        let decoded = parse_clixml(&to_clixml(&en)).unwrap();
+        assert_eq!(decoded, vec![en]);
+    }
+
+    #[test]
+    fn objs_wrapper_is_unwrapped_and_depth_guarded() {
+        let xml = concat!(
+            r#"<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">"#,
+            r#"<Obj RefId="0"><TN RefId="0"><T>T</T></TN><MS><S N="k">v</S></MS></Obj>"#,
+            r#"<Ref RefId="0"/><Obj RefId="1"><TNRef RefId="0"/><MS><I32 N="n">7</I32></MS></Obj>"#,
+            r#"</Objs>"#,
+        );
+        let got = parse_clixml(xml).unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], got[1]);
+        let PsValue::Object(second) = &got[2] else {
+            panic!("{got:?}");
+        };
+        assert_eq!(second.type_names, vec!["T".to_string()]);
+        assert_eq!(second.get("n"), Some(&PsValue::I32(7)));
+
+        // Empty `<Objs/>` and `<Objs></Objs>` decode to empty Vec.
+        assert_eq!(parse_clixml("<Objs/>").unwrap(), vec![]);
+        assert_eq!(parse_clixml("<Objs></Objs>").unwrap(), vec![]);
+
+        // Unclosed `<Objs>` is an error.
+        assert!(parse_clixml("<Objs><S>a</S>").is_err());
+
+        // Deeply nested `<Objs>` hits `MAX_NESTING_DEPTH`.
+        let deep = "<Objs>".repeat(MAX_NESTING_DEPTH as usize + 5)
+            + "<Nil/>"
+            + &"</Objs>".repeat(MAX_NESTING_DEPTH as usize + 5);
+        let err = parse_clixml(&deep).unwrap_err();
+        assert!(err.to_string().contains("nested deeper"), "{err}");
+    }
+
+    #[test]
+    fn self_closed_empty_elements_and_containers_decode() {
+        let xml = concat!(
+            r#"<Obj RefId="empty"/>"#,
+            r#"<Ref RefId="empty"/>"#,
+            r#"<BA/><SS/><XD/><URI/><Version/><DT/><TS/>"#,
+        );
+        let got = parse_clixml(xml).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                PsValue::Object(PsObject::new()),
+                PsValue::Object(PsObject::new()),
+                PsValue::Bytes(Vec::new()),
+                PsValue::SecureString(String::new()),
+                PsValue::Xml(String::new()),
+                PsValue::Uri(String::new()),
+                PsValue::Version(String::new()),
+                PsValue::DateTime(String::new()),
+                PsValue::Duration(String::new()),
+            ]
+        );
+
+        // Inside `<MS>`: properties with self-closed values must not vanish.
+        let xml = r#"<Obj><MS><Obj N="o" RefId="1"/><BA N="b"/><SS N="s"/><XD N="x"/><URI N="u"/><Version N="v"/><DT N="d"/><TS N="t"/></MS></Obj>"#;
+        let got = parse_clixml(xml).unwrap();
+        let [PsValue::Object(o)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert_eq!(o.get("o"), Some(&PsValue::Object(PsObject::new())));
+        assert_eq!(o.get("b"), Some(&PsValue::Bytes(Vec::new())));
+        assert_eq!(o.get("s"), Some(&PsValue::SecureString(String::new())));
+        assert_eq!(o.get("x"), Some(&PsValue::Xml(String::new())));
+        assert_eq!(o.get("u"), Some(&PsValue::Uri(String::new())));
+        assert_eq!(o.get("v"), Some(&PsValue::Version(String::new())));
+        assert_eq!(o.get("d"), Some(&PsValue::DateTime(String::new())));
+        assert_eq!(o.get("t"), Some(&PsValue::Duration(String::new())));
+
+        // Self-closed empty containers inside `<Obj>` (`.NET XmlWriter` for `@()` / `@{}`).
+        for tag in ["LST", "IE", "QUE", "STK"] {
+            let xml = format!(r#"<Obj RefId="0"><{tag}/></Obj>"#);
+            let got = parse_clixml(&xml).unwrap();
+            let [PsValue::Object(o)] = got.as_slice() else {
+                panic!("{tag}: {got:?}");
+            };
+            assert_eq!(o.get("_value"), Some(&PsValue::List(Vec::new())), "{tag}");
+        }
+        let got = parse_clixml(r#"<Obj RefId="0"><DCT/></Obj>"#).unwrap();
+        let [PsValue::Object(o)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert_eq!(o.get("_value"), Some(&PsValue::Dict(Vec::new())));
+    }
+
+    #[test]
+    fn xsd_inf_roundtrips_for_double_and_single() {
+        for value in [
+            PsValue::Double(f64::INFINITY),
+            PsValue::Double(f64::NEG_INFINITY),
+            PsValue::F32(f32::INFINITY),
+            PsValue::F32(f32::NEG_INFINITY),
+        ] {
+            let xml = to_clixml(&value);
+            assert!(xml.contains("INF"), "{xml}");
+            assert_eq!(parse_clixml(&xml).unwrap(), vec![value], "{xml}");
+        }
     }
 
     // ---------- <TNRef> copies and the decoded-size budget ----------

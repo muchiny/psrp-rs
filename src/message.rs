@@ -88,6 +88,12 @@ pub enum MessageType {
     ConnectRunspacePool,
     RunspacePoolInitData,
     ResetRunspaceState,
+    /// Legacy non-standard variant retained for SemVer compatibility.
+    ///
+    /// MS-PSRP §2.2.1 defines no `CloseRunspacePool` message type (pool
+    /// closure happens at the transport layer via WS-Man `Delete` or
+    /// OutOfProc `<Close/>`). `RunspacePoolStateMachine::close` no longer
+    /// emits this message.
     CloseRunspacePool,
     Unknown(u32),
 }
@@ -102,7 +108,7 @@ impl MessageType {
             Self::PublicKey => 0x0001_0005,
             Self::EncryptedSessionKey => 0x0001_0006,
             Self::PublicKeyRequest => 0x0001_0007,
-            Self::ConnectRunspacePool => 0x0002_100B,
+            Self::ConnectRunspacePool => 0x0001_0008,
             Self::SetMaxRunspaces => 0x0002_1002,
             Self::SetMinRunspaces => 0x0002_1003,
             Self::RunspaceAvailability => 0x0002_1004,
@@ -112,8 +118,8 @@ impl MessageType {
             Self::UserEvent => 0x0002_1008,
             Self::ApplicationPrivateData => 0x0002_1009,
             Self::GetCommandMetadata => 0x0002_100A,
-            Self::RunspacePoolInitData => 0x0002_100C,
-            Self::ResetRunspaceState => 0x0002_100D,
+            Self::RunspacePoolInitData => 0x0002_100B,
+            Self::ResetRunspaceState => 0x0002_100C,
             Self::RunspacePoolHostCall => 0x0002_1100,
             Self::RunspacePoolHostResponse => 0x0002_1101,
             Self::PipelineInput => 0x0004_1002,
@@ -142,6 +148,7 @@ impl MessageType {
             0x0001_0005 => Self::PublicKey,
             0x0001_0006 => Self::EncryptedSessionKey,
             0x0001_0007 => Self::PublicKeyRequest,
+            0x0001_0008 => Self::ConnectRunspacePool,
             0x0002_1002 => Self::SetMaxRunspaces,
             0x0002_1003 => Self::SetMinRunspaces,
             0x0002_1004 => Self::RunspaceAvailability,
@@ -151,9 +158,8 @@ impl MessageType {
             0x0002_1008 => Self::UserEvent,
             0x0002_1009 => Self::ApplicationPrivateData,
             0x0002_100A => Self::GetCommandMetadata,
-            0x0002_100B => Self::ConnectRunspacePool,
-            0x0002_100C => Self::RunspacePoolInitData,
-            0x0002_100D => Self::ResetRunspaceState,
+            0x0002_100B => Self::RunspacePoolInitData,
+            0x0002_100C => Self::ResetRunspaceState,
             0x0002_100E => Self::CloseRunspacePool,
             0x0002_1100 => Self::RunspacePoolHostCall,
             0x0002_1101 => Self::RunspacePoolHostResponse,
@@ -394,6 +400,34 @@ mod tests {
         for mt in all {
             assert_eq!(MessageType::from_u32(mt.to_u32()), mt, "{mt:?}");
         }
+    }
+
+    #[test]
+    fn ms_psrp_section_2_2_1_wire_codes() {
+        assert_eq!(MessageType::ConnectRunspacePool.to_u32(), 0x0001_0008);
+        assert_eq!(
+            MessageType::from_u32(0x0001_0008),
+            MessageType::ConnectRunspacePool
+        );
+        assert_eq!(MessageType::RunspacePoolInitData.to_u32(), 0x0002_100B);
+        assert_eq!(
+            MessageType::from_u32(0x0002_100B),
+            MessageType::RunspacePoolInitData
+        );
+        assert_eq!(MessageType::ResetRunspaceState.to_u32(), 0x0002_100C);
+        assert_eq!(
+            MessageType::from_u32(0x0002_100C),
+            MessageType::ResetRunspaceState
+        );
+        assert_eq!(
+            MessageType::from_u32(0x0002_100D),
+            MessageType::Unknown(0x0002_100D)
+        );
+        assert_eq!(MessageType::CloseRunspacePool.to_u32(), 0x0002_100E);
+        assert_eq!(
+            MessageType::from_u32(0x0002_100E),
+            MessageType::CloseRunspacePool
+        );
     }
 
     #[test]

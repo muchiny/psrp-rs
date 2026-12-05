@@ -26,7 +26,7 @@
 //! This module never touches `russh` or `winrm_rs`.
 
 #[cfg(test)]
-mod fake;
+pub(crate) mod fake;
 mod packet;
 mod session;
 mod transport;

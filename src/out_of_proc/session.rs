@@ -31,7 +31,7 @@
 //! for good. Every later request then fails at once with the same reason,
 //! without writing anything.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,6 +39,10 @@ use uuid::Uuid;
 
 use super::packet::{LineSplitter, MAX_DATA_PAYLOAD, Packet, Stream, parse_line};
 use crate::error::{PsrpError, Result};
+use crate::fragment::FRAGMENT_HEADER_LEN;
+
+const FLAG_START: u8 = 0x01;
+const FLAG_END: u8 = 0x02;
 
 /// Bound on every request: writing its line, then waiting for its
 /// acknowledgement. PowerShell's own client waits 60 s for `SignalAck` and
@@ -84,9 +88,21 @@ pub(crate) struct OutOfProcSession<P: Pipe> {
     pipe: P,
     /// Cuts the server's stdout into lines.
     lines: LineSplitter,
-    /// `<Data>` payloads received and not yet handed out by `recv`.
-    inbound: VecDeque<Vec<u8>>,
-    /// What `inbound` costs: its bytes plus [`QUEUE_ENTRY_OVERHEAD`] per entry.
+    /// `<Data>` payloads received and not yet handed out by `recv`, each a
+    /// complete PSRP fragment framed per `PSGuid` alongside its originating
+    /// pipeline id (`None` for the pool stream `Uuid::nil()`).
+    inbound: VecDeque<(Option<Uuid>, Vec<u8>)>,
+    /// Per-`PSGuid` buffer of bytes that have not yet completed a 21-byte-header
+    /// PSRP fragment, preventing mid-fragment interleaving across `PSGuid`s.
+    partial_fragments: HashMap<Uuid, Vec<u8>>,
+    /// Active multi-fragment `(PSGuid, server_object_id) -> local_object_id`
+    /// mapping so concurrent multi-fragment messages on different `PSGuid`s
+    /// cannot collide on `ObjectId` in the shared downstream `Reassembler`.
+    object_ids: HashMap<(Uuid, u64), u64>,
+    /// Next local `ObjectId` handed to the downstream `Reassembler`.
+    next_object_id: u64,
+    /// What `inbound`, `partial_fragments` and `object_ids` cost together:
+    /// buffered bytes plus [`QUEUE_ENTRY_OVERHEAD`] per entry.
     inbound_bytes: usize,
     /// Limit on `inbound_bytes`: [`MAX_QUEUED_BYTES`] outside tests.
     max_queued_bytes: usize,
@@ -102,8 +118,14 @@ pub(crate) struct OutOfProcSession<P: Pipe> {
     /// set when the next operation starts means the send was dropped with
     /// part of a PSRP fragment on the server.
     payload_in_progress: bool,
-    /// The pipeline whose `<Command>` was acknowledged and not yet closed.
-    open_command: Option<Uuid>,
+    /// Pipelines whose `<Command>` was acknowledged and not yet closed,
+    /// in opening order.
+    open_commands: Vec<Uuid>,
+    /// When `true`, multiple commands may stay open simultaneously and the
+    /// caller closes each explicitly via [`Self::close_command`]. When `false`
+    /// (sequential mode), sending on a new pipeline closes any previously open
+    /// command first.
+    concurrent: bool,
     /// Why the session is unusable, once it is.
     broken: Option<String>,
 }
@@ -114,15 +136,31 @@ impl<P: Pipe> OutOfProcSession<P> {
             pipe,
             lines: LineSplitter::new(),
             inbound: VecDeque::new(),
+            partial_fragments: HashMap::new(),
+            object_ids: HashMap::new(),
+            next_object_id: 1,
             inbound_bytes: 0,
             max_queued_bytes: MAX_QUEUED_BYTES,
             ack_timeout: ACK_TIMEOUT,
             awaiting: None,
             write_in_progress: false,
             payload_in_progress: false,
-            open_command: None,
+            open_commands: Vec::new(),
+            concurrent: false,
             broken: None,
         }
+    }
+
+    pub(crate) fn set_concurrent_mode(&mut self, enabled: bool) {
+        self.concurrent = enabled;
+    }
+
+    pub(crate) fn is_concurrent(&self) -> bool {
+        self.concurrent
+    }
+
+    pub(crate) fn is_command_open(&self, pid: Uuid) -> bool {
+        self.open_commands.contains(&pid)
     }
 
     /// Bound every request by `timeout` instead of [`ACK_TIMEOUT`].
@@ -152,10 +190,12 @@ impl<P: Pipe> OutOfProcSession<P> {
             // A request dropped mid-flight may have opened or closed a
             // command: read its acknowledgement before looking.
             self.settle_bounded().await?;
-            if self.open_command != Some(guid) {
-                if let Some(prev) = self.open_command {
-                    self.request(Packet::Close(prev), Packet::CloseAck(prev))
-                        .await?;
+            if !self.open_commands.contains(&guid) {
+                if !self.concurrent {
+                    while let Some(prev) = self.open_commands.last().copied() {
+                        self.request(Packet::Close(prev), Packet::CloseAck(prev))
+                            .await?;
+                    }
                 }
                 self.request(Packet::Command(guid), Packet::CommandAck(guid))
                     .await?;
@@ -182,9 +222,15 @@ impl<P: Pipe> OutOfProcSession<P> {
     /// that the pool can still see a terminal state; then comes the error.
     /// That includes the `<Data>` queued by the very chunk that broke it.
     pub(crate) async fn recv(&mut self) -> Result<Vec<u8>> {
+        self.recv_with_guid().await.map(|(_, payload)| payload)
+    }
+
+    /// Like [`Self::recv`], also returning the originating pipeline UUID
+    /// (`None` for `Uuid::nil()` pool-level `<Data>` lines).
+    pub(crate) async fn recv_with_guid(&mut self) -> Result<(Option<Uuid>, Vec<u8>)> {
         loop {
-            if let Some(payload) = self.dequeue() {
-                return Ok(payload);
+            if let Some(item) = self.dequeue() {
+                return Ok(item);
             }
             self.ready()?;
             if let Err(e) = self.pump().await {
@@ -194,22 +240,23 @@ impl<P: Pipe> OutOfProcSession<P> {
         }
     }
 
-    /// The oldest queued non-empty payload.
-    fn dequeue(&mut self) -> Option<Vec<u8>> {
-        while let Some(payload) = self.inbound.pop_front() {
+    /// The oldest queued non-empty payload and its originating pipeline id.
+    fn dequeue(&mut self) -> Option<(Option<Uuid>, Vec<u8>)> {
+        while let Some((guid, payload)) = self.inbound.pop_front() {
             self.inbound_bytes = self.inbound_bytes.saturating_sub(queue_cost(&payload));
             if !payload.is_empty() {
-                return Some(payload);
+                return Some((guid, payload));
             }
         }
         None
     }
 
-    /// Stops the open pipeline with `<Signal>`. Without one, writes nothing.
+    /// Stops the most recently opened pipeline with `<Signal>`. Without one,
+    /// writes nothing.
     pub(crate) async fn signal(&mut self) -> Result<()> {
         self.ready()?;
         self.settle_bounded().await?;
-        match self.open_command {
+        match self.open_commands.last().copied() {
             Some(pid) => {
                 self.request(Packet::Signal(pid), Packet::SignalAck(pid))
                     .await
@@ -218,14 +265,40 @@ impl<P: Pipe> OutOfProcSession<P> {
         }
     }
 
-    /// Closes the open command, if any, then the session.
+    /// Stops a specific open pipeline `pid` with `<Signal>`. If `pid` is not
+    /// currently open, writes nothing.
+    pub(crate) async fn signal_command(&mut self, pid: Uuid) -> Result<()> {
+        self.ready()?;
+        self.settle_bounded().await?;
+        if !pid.is_nil() && self.open_commands.contains(&pid) {
+            self.request(Packet::Signal(pid), Packet::SignalAck(pid))
+                .await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Closes a specific open pipeline `pid` with `<Close>` and waits for its
+    /// `<CloseAck>`. If `pid` is not currently open, writes nothing.
+    pub(crate) async fn close_command(&mut self, pid: Uuid) -> Result<()> {
+        self.ready()?;
+        self.settle_bounded().await?;
+        if !pid.is_nil() && self.open_commands.contains(&pid) {
+            self.request(Packet::Close(pid), Packet::CloseAck(pid))
+                .await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Closes every open command, if any, then the session.
     ///
-    /// `pwsh` never acknowledges the session `<Close>` while a command is
+    /// `pwsh` never acknowledges the session `<Close>` while any command is
     /// open, hence the order.
     pub(crate) async fn close(&mut self) -> Result<()> {
         self.ready()?;
         self.settle_bounded().await?;
-        if let Some(pid) = self.open_command {
+        while let Some(pid) = self.open_commands.last().copied() {
             self.request(Packet::Close(pid), Packet::CloseAck(pid))
                 .await?;
         }
@@ -333,7 +406,7 @@ impl<P: Pipe> OutOfProcSession<P> {
             return Ok(());
         };
         match packet {
-            Packet::Data { payload, .. } => self.queue(payload),
+            Packet::Data { guid, payload, .. } => self.queue(guid, payload),
             Packet::DataAck(_)
             | Packet::CommandAck(_)
             | Packet::SignalAck(_)
@@ -356,24 +429,173 @@ impl<P: Pipe> OutOfProcSession<P> {
         }
     }
 
-    fn queue(&mut self, payload: Vec<u8>) -> Result<()> {
-        let total = self.inbound_bytes.saturating_add(queue_cost(&payload));
+    fn queue(&mut self, guid: Uuid, mut payload: Vec<u8>) -> Result<()> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        // In concurrent mode, drop `<Data>` carrying an unknown or already
+        // closed non-nil `PSGuid` before allocating in `partial_fragments`,
+        // `object_ids`, or `inbound`.
+        if self.concurrent && !guid.is_nil() && !self.open_commands.contains(&guid) {
+            tracing::debug!(%guid, "dropping OutOfProc <Data> for non-open concurrent command");
+            return Ok(());
+        }
+        let tag = (!guid.is_nil()).then_some(guid);
+        // Fast path: no buffered bytes for `guid` and `payload` is a single
+        // complete PSRP fragment. Avoids copying or touching `partial_fragments`.
+        if !self.partial_fragments.contains_key(&guid)
+            && let Some(frag_len) = peek_fragment_len(&payload, self.max_queued_bytes)?
+            && frag_len == payload.len()
+        {
+            self.charge_inbound(queue_cost(&payload))?;
+            self.remap_object_id(guid, &mut payload)?;
+            self.inbound.push_back((tag, payload));
+            return Ok(());
+        }
+
+        let had_partial = self.partial_fragments.contains_key(&guid);
+        let incoming_cost = if had_partial {
+            payload.len()
+        } else {
+            queue_cost(&payload)
+        };
+        self.charge_inbound(incoming_cost)?;
+
+        let mut buf = self.partial_fragments.remove(&guid).unwrap_or_default();
+        buf.extend_from_slice(&payload);
+
+        let mut consumed = 0usize;
+        while let Some(pending) = buf.get(consumed..) {
+            let Some(frag_len) = peek_fragment_len(pending, self.max_queued_bytes)? else {
+                break;
+            };
+            let Some(slice) = pending.get(..frag_len) else {
+                break;
+            };
+            let mut frag = slice.to_vec();
+            consumed = consumed.saturating_add(frag_len);
+            // If bytes remain in `buf` after this fragment, `partial_fragments`
+            // stays alive so this queued entry needs its own overhead; if this
+            // fragment drains `buf` completely, `partial_fragments`'s entry
+            // overhead transfers directly to the queued entry.
+            if consumed < buf.len() {
+                self.charge_inbound(QUEUE_ENTRY_OVERHEAD)?;
+            }
+            self.remap_object_id(guid, &mut frag)?;
+            self.inbound.push_back((tag, frag));
+        }
+
+        if consumed < buf.len() {
+            buf.drain(..consumed);
+            self.partial_fragments.insert(guid, buf);
+        }
+        Ok(())
+    }
+
+    fn charge_inbound(&mut self, bytes: usize) -> Result<()> {
+        let total = self.inbound_bytes.saturating_add(bytes);
         if total > self.max_queued_bytes {
-            return Err(PsrpError::protocol(format!(
-                "PowerShell sent more than {} bytes of data that were not received",
-                self.max_queued_bytes
-            )));
+            return Err(queue_limit_error(self.max_queued_bytes));
         }
         self.inbound_bytes = total;
-        self.inbound.push_back(payload);
         Ok(())
+    }
+
+    fn alloc_object_id(&mut self) -> Result<u64> {
+        let id = self.next_object_id;
+        self.next_object_id = id
+            .checked_add(1)
+            .ok_or_else(|| PsrpError::protocol("OutOfProc fragment object id space exhausted"))?;
+        Ok(id)
+    }
+
+    /// Rewrite a complete fragment's 8-byte `ObjectId` from the server's
+    /// per-`PSGuid` namespace into a session-wide unique id so concurrent
+    /// multi-fragment messages on different `PSGuid`s cannot collide in the
+    /// shared downstream `Reassembler`.
+    fn remap_object_id(&mut self, guid: Uuid, frag: &mut [u8]) -> Result<()> {
+        let Some((oid_slot, rest)) = frag.split_first_chunk_mut::<8>() else {
+            return Ok(());
+        };
+        let Some((fid_slot, rest)) = rest.split_first_chunk_mut::<8>() else {
+            return Ok(());
+        };
+        let Some((flags_slot, _)) = rest.split_first_chunk_mut::<1>() else {
+            return Ok(());
+        };
+        let [flags] = *flags_slot;
+        let server_oid = u64::from_be_bytes(*oid_slot);
+        let fragment_id = u64::from_be_bytes(*fid_slot);
+        let start = flags & FLAG_START != 0;
+        let end = flags & FLAG_END != 0;
+        let local_oid = match (start, end) {
+            (true, true) => {
+                if let Some(&existing) = self.object_ids.get(&(guid, server_oid)) {
+                    existing
+                } else {
+                    self.alloc_object_id()?
+                }
+            }
+            (true, false) => {
+                if let Some(&existing) = self.object_ids.get(&(guid, server_oid)) {
+                    existing
+                } else if fragment_id == 0 {
+                    self.charge_inbound(QUEUE_ENTRY_OVERHEAD)?;
+                    let id = self.alloc_object_id()?;
+                    self.object_ids.insert((guid, server_oid), id);
+                    id
+                } else {
+                    // Downstream `Reassembler` rejects a start fragment with
+                    // non-zero `fragment_id` without tracking it.
+                    self.alloc_object_id()?
+                }
+            }
+            (false, true) => {
+                if let Some(existing) = self.object_ids.remove(&(guid, server_oid)) {
+                    self.inbound_bytes = self.inbound_bytes.saturating_sub(QUEUE_ENTRY_OVERHEAD);
+                    existing
+                } else {
+                    self.alloc_object_id()?
+                }
+            }
+            (false, false) => {
+                if let Some(&existing) = self.object_ids.get(&(guid, server_oid)) {
+                    existing
+                } else {
+                    self.alloc_object_id()?
+                }
+            }
+        };
+        *oid_slot = local_oid.to_be_bytes();
+        Ok(())
+    }
+
+    fn drop_guid_state(&mut self, guid: Uuid) {
+        if let Some(buf) = self.partial_fragments.remove(&guid) {
+            self.inbound_bytes = self.inbound_bytes.saturating_sub(queue_cost(&buf));
+        }
+        let before = self.object_ids.len();
+        self.object_ids.retain(|(g, _), _| *g != guid);
+        let removed = before.saturating_sub(self.object_ids.len());
+        self.inbound_bytes = self
+            .inbound_bytes
+            .saturating_sub(removed.saturating_mul(QUEUE_ENTRY_OVERHEAD));
     }
 
     /// Records what the request acknowledged by `ack` changed on the server.
     fn acknowledged(&mut self, ack: &Packet) {
         match ack {
-            Packet::CommandAck(pid) => self.open_command = Some(*pid),
-            Packet::CloseAck(pid) if self.open_command == Some(*pid) => self.open_command = None,
+            Packet::CommandAck(pid) => {
+                if !self.open_commands.contains(pid) {
+                    self.open_commands.push(*pid);
+                }
+            }
+            Packet::CloseAck(pid) => {
+                if let Some(pos) = self.open_commands.iter().position(|p| p == pid) {
+                    self.open_commands.remove(pos);
+                    self.drop_guid_state(*pid);
+                }
+            }
             _ => {}
         }
     }
@@ -413,9 +635,43 @@ impl<P: Pipe> OutOfProcSession<P> {
     }
 }
 
+fn queue_limit_error(max_queued_bytes: usize) -> PsrpError {
+    PsrpError::protocol(format!(
+        "PowerShell sent more than {max_queued_bytes} bytes of data that were not received"
+    ))
+}
+
+/// What `len` bytes count for against [`MAX_QUEUED_BYTES`] as one queued entry.
+fn queue_cost_len(len: usize) -> usize {
+    len.saturating_add(QUEUE_ENTRY_OVERHEAD)
+}
+
 /// What `payload` counts for against [`MAX_QUEUED_BYTES`] while queued.
 fn queue_cost(payload: &[u8]) -> usize {
-    payload.len().saturating_add(QUEUE_ENTRY_OVERHEAD)
+    queue_cost_len(payload.len())
+}
+
+/// Total wire length (`FRAGMENT_HEADER_LEN + blob_len`) of the PSRP fragment
+/// starting at `buf`, or `Ok(None)` if fewer than 21 bytes have arrived yet.
+///
+/// Fails closed immediately if the announced fragment alone would exceed
+/// `max_queued_bytes` so a hostile header cannot stall or blow up the buffer.
+fn peek_fragment_len(buf: &[u8], max_queued_bytes: usize) -> Result<Option<usize>> {
+    let Some((_, rest)) = buf.split_first_chunk::<17>() else {
+        return Ok(None);
+    };
+    let Some((len_bytes, _)) = rest.split_first_chunk::<4>() else {
+        return Ok(None);
+    };
+    let blob_len = usize::try_from(u32::from_be_bytes(*len_bytes))
+        .map_err(|_| queue_limit_error(max_queued_bytes))?;
+    let total = FRAGMENT_HEADER_LEN
+        .checked_add(blob_len)
+        .ok_or_else(|| queue_limit_error(max_queued_bytes))?;
+    if queue_cost_len(total) > max_queued_bytes {
+        return Err(queue_limit_error(max_queued_bytes));
+    }
+    Ok(Some(total))
 }
 
 /// The element of the request that `ack` acknowledges, and its `PSGuid`.
@@ -440,7 +696,7 @@ fn request_element(ack: &Packet) -> (&'static str, Uuid) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::{Reassembler, encode_message};
+    use crate::fragment::{Fragment, Reassembler, encode_message};
     use crate::message::{MessageType, PsrpMessage};
     use crate::out_of_proc::fake::{FakeHandle, FakePwsh};
     use crate::pipeline::{PipelineState, extract_pipeline_state};
@@ -473,6 +729,11 @@ mod tests {
     /// A packet as `pwsh` on Windows writes it, CRLF-terminated.
     fn server_line(packet: &Packet) -> String {
         format!("{}\r\n", line(packet))
+    }
+
+    /// Wrap `payload` in a single complete PSRP fragment (`object_id = 1`).
+    fn frag(payload: &[u8]) -> Vec<u8> {
+        encode_message(1, payload)
     }
 
     #[tokio::test]
@@ -559,9 +820,10 @@ mod tests {
     #[tokio::test]
     async fn data_received_while_waiting_for_an_ack_is_kept_for_recv() -> Result<()> {
         let (mut s, h) = session();
-        h.inject(&server_line(&data(Uuid::nil(), b"early")));
+        let early = frag(b"early");
+        h.inject(&server_line(&data(Uuid::nil(), &early)));
         s.send(Uuid::nil(), b"a").await?;
-        assert_eq!(s.recv().await?, b"early");
+        assert_eq!(s.recv().await?, early);
         assert!(h.violations().is_empty(), "{:?}", h.violations());
         Ok(())
     }
@@ -672,10 +934,11 @@ mod tests {
     async fn lines_before_a_bad_line_in_the_same_chunk_are_processed() -> Result<()> {
         let (mut s, h) = session();
         h.set_chunk_size(4096);
-        let mut chunk = server_line(&data(Uuid::nil(), b"kept")).into_bytes();
+        let kept = frag(b"kept");
+        let mut chunk = server_line(&data(Uuid::nil(), &kept)).into_bytes();
         chunk.extend_from_slice(b"\xff\r\n");
         h.inject_bytes(&chunk);
-        assert_eq!(s.recv().await?, b"kept");
+        assert_eq!(s.recv().await?, kept);
         let err = s.recv().await.unwrap_err();
         assert!(err.to_string().contains("not valid UTF-8"), "{err}");
         Ok(())
@@ -777,7 +1040,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_request_dropped_while_its_line_is_written_breaks_the_session() -> Result<()> {
         let (mut s, h) = session();
-        h.inject(&server_line(&data(Uuid::nil(), b"early")));
+        let early = frag(b"early");
+        h.inject(&server_line(&data(Uuid::nil(), &early)));
         s.send(Uuid::nil(), b"a").await?;
         let before = h.written();
         h.stall_writes(true);
@@ -798,7 +1062,7 @@ mod tests {
         assert_eq!(s.signal().await.unwrap_err().to_string(), err.to_string());
         assert_eq!(s.close().await.unwrap_err().to_string(), err.to_string());
         // What was already received is still handed out, then the error.
-        assert_eq!(s.recv().await?, b"early");
+        assert_eq!(s.recv().await?, early);
         assert_eq!(s.recv().await.unwrap_err().to_string(), err.to_string());
         // Nothing after the half-written line: it would have been corrupted.
         assert_eq!(h.written(), before);
@@ -809,7 +1073,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_send_dropped_between_two_data_lines_breaks_the_session() -> Result<()> {
         let (mut s, h) = session();
-        h.inject(&server_line(&data(Uuid::nil(), b"early")));
+        let early = frag(b"early");
+        h.inject(&server_line(&data(Uuid::nil(), &early)));
         // The first Data line of the payload is acknowledged, the second
         // one's acknowledgement is held: the send is dropped between them,
         // a partial PSRP fragment left in pwsh's reassembler.
@@ -836,7 +1101,7 @@ mod tests {
         assert_eq!(s.signal().await.unwrap_err().to_string(), err.to_string());
         assert_eq!(s.close().await.unwrap_err().to_string(), err.to_string());
         // What was already received is still handed out, then the error.
-        assert_eq!(s.recv().await?, b"early");
+        assert_eq!(s.recv().await?, early);
         assert_eq!(s.recv().await.unwrap_err().to_string(), err.to_string());
         // Nothing after the partial payload.
         assert_eq!(h.written(), before);
@@ -943,9 +1208,10 @@ mod tests {
     async fn flooding_without_ack_breaks_the_session() {
         let (fake, h) = FakePwsh::new();
         let mut s = OutOfProcSession::new(fake).with_max_queued_bytes(1024);
+        let chunk = frag(&[1u8; 600 - FRAGMENT_HEADER_LEN]);
         h.hold_replies(true);
         for _ in 0..3 {
-            h.inject(&server_line(&data(Uuid::nil(), &[1u8; 600])));
+            h.inject(&server_line(&data(Uuid::nil(), &chunk)));
         }
         h.hold_replies(false);
 
@@ -960,11 +1226,13 @@ mod tests {
 
     #[tokio::test]
     async fn many_tiny_data_lines_count_their_overhead_against_the_queue_limit() {
-        // 20 bytes of payload, but each queued entry costs heap beyond it.
+        // 20 tiny fragments (440 bytes of wire data), but each queued entry
+        // costs QUEUE_ENTRY_OVERHEAD beyond its bytes.
         let (fake, h) = FakePwsh::new();
         let mut s = OutOfProcSession::new(fake).with_max_queued_bytes(1024);
+        let tiny = frag(&[1u8]);
         for _ in 0..20 {
-            h.inject(&server_line(&data(Uuid::nil(), &[1u8])));
+            h.inject(&server_line(&data(Uuid::nil(), &tiny)));
         }
 
         let err = s.send(Uuid::nil(), b"a").await.unwrap_err();
@@ -979,17 +1247,21 @@ mod tests {
     async fn received_data_frees_its_whole_cost_in_the_queue() -> Result<()> {
         let (fake, h) = FakePwsh::new();
         let mut s = OutOfProcSession::new(fake).with_max_queued_bytes(1024);
-        // Just under the limit each round; any cost not given back on
-        // `recv` would add up across rounds.
+        let tiny = frag(&[1u8]);
+        let mut reassembler = Reassembler::new();
+        // 11 * (22 + 64) = 946 <= 1024 each round; any cost not given back on
+        // `recv` would exceed 1024 on round 2.
         for _ in 0..3 {
-            for _ in 0..15 {
-                h.inject(&server_line(&data(Uuid::nil(), &[1u8])));
+            for _ in 0..11 {
+                h.inject(&server_line(&data(Uuid::nil(), &tiny)));
             }
             s.send(Uuid::nil(), b"a").await?;
-            for _ in 0..15 {
-                assert_eq!(s.recv().await?, [1u8]);
+            for _ in 0..11 {
+                let chunk = s.recv().await?;
+                assert_eq!(reassembler.feed(&chunk)?, vec![vec![1u8]]);
             }
         }
+        assert_eq!(s.inbound_bytes, 0);
         Ok(())
     }
 
@@ -999,7 +1271,7 @@ mod tests {
         h.set_chunk_size(1);
         s.send(P1, b"x").await?;
 
-        let payload = b"\x00\x01\r\n<Data>\xff".to_vec();
+        let payload = frag(b"\x00\x01\r\n<Data>\xff");
         h.inject(&server_line(&data(P1, &payload)));
         assert_eq!(s.recv().await?, payload);
         assert!(h.violations().is_empty(), "{:?}", h.violations());
@@ -1012,17 +1284,22 @@ mod tests {
         // An entry costs its bytes plus QUEUE_ENTRY_OVERHEAD: 960 + 64 = 1024.
         let (fake, h) = FakePwsh::new();
         let mut s = OutOfProcSession::new(fake).with_max_queued_bytes(1024);
-        let fits = vec![1u8; 1024 - QUEUE_ENTRY_OVERHEAD];
+        let fits = frag(&vec![
+            1u8;
+            1024 - QUEUE_ENTRY_OVERHEAD - FRAGMENT_HEADER_LEN
+        ]);
+        assert_eq!(fits.len(), 1024 - QUEUE_ENTRY_OVERHEAD);
         h.inject(&server_line(&data(Uuid::nil(), &fits)));
         s.send(Uuid::nil(), b"a").await?;
         assert_eq!(s.recv().await?, fits);
 
         let (fake, h) = FakePwsh::new();
         let mut s = OutOfProcSession::new(fake).with_max_queued_bytes(1024);
-        h.inject(&server_line(&data(
-            Uuid::nil(),
-            &vec![1u8; 1024 - QUEUE_ENTRY_OVERHEAD + 1],
-        )));
+        let too_big = frag(&vec![
+            1u8;
+            1024 - QUEUE_ENTRY_OVERHEAD - FRAGMENT_HEADER_LEN + 1
+        ]);
+        h.inject(&server_line(&data(Uuid::nil(), &too_big)));
         let err = s.send(Uuid::nil(), b"a").await.unwrap_err();
         assert!(
             err.to_string()
@@ -1065,12 +1342,209 @@ mod tests {
         // outside; pin its contract directly.
         let (mut s, _h) = session();
         s.acknowledged(&Packet::CommandAck(P1));
-        assert_eq!(s.open_command, Some(P1));
+        assert_eq!(s.open_commands, vec![P1]);
         s.acknowledged(&Packet::CloseAck(P2));
-        assert_eq!(s.open_command, Some(P1));
+        assert_eq!(s.open_commands, vec![P1]);
         s.acknowledged(&Packet::CloseAck(Uuid::nil()));
-        assert_eq!(s.open_command, Some(P1));
+        assert_eq!(s.open_commands, vec![P1]);
         s.acknowledged(&Packet::CloseAck(P1));
-        assert_eq!(s.open_command, None);
+        assert_eq!(s.open_commands, Vec::<Uuid>::new());
+    }
+
+    #[tokio::test]
+    async fn interleaved_mid_fragment_data_across_psguids_does_not_corrupt() -> Result<()> {
+        let (mut s, h) = session();
+        let p1_frag = encode_message(1, b"pipeline-one-payload-0123456789");
+        let pool_frag = encode_message(1, b"pool-payload");
+
+        // Interleave both streams mid-header and mid-blob.
+        h.inject(&server_line(&data(P1, &p1_frag[..10])));
+        h.inject(&server_line(&data(Uuid::nil(), &pool_frag[..15])));
+        h.inject(&server_line(&data(P1, &p1_frag[10..30])));
+        h.inject(&server_line(&data(Uuid::nil(), &pool_frag[15..])));
+        h.inject(&server_line(&data(P1, &p1_frag[30..])));
+
+        let mut reassembler = Reassembler::new();
+        let first = reassembler.feed(&s.recv().await?)?;
+        let second = reassembler.feed(&s.recv().await?)?;
+        assert_eq!(first, vec![b"pool-payload".to_vec()]);
+        assert_eq!(second, vec![b"pipeline-one-payload-0123456789".to_vec()]);
+        assert!(reassembler.is_idle());
+        assert!(s.partial_fragments.is_empty());
+        assert_eq!(s.inbound_bytes, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_multi_fragment_messages_with_same_object_id_across_psguids_do_not_collide()
+    -> Result<()> {
+        let (mut s, h) = session();
+        let p1_start = Fragment {
+            object_id: 7,
+            fragment_id: 0,
+            start: true,
+            end: false,
+            blob: b"p1-part1-".to_vec(),
+        }
+        .encode();
+        let pool_start = Fragment {
+            object_id: 7,
+            fragment_id: 0,
+            start: true,
+            end: false,
+            blob: b"pool-part1-".to_vec(),
+        }
+        .encode();
+        let p1_end = Fragment {
+            object_id: 7,
+            fragment_id: 1,
+            start: false,
+            end: true,
+            blob: b"p1-part2".to_vec(),
+        }
+        .encode();
+        let pool_end = Fragment {
+            object_id: 7,
+            fragment_id: 1,
+            start: false,
+            end: true,
+            blob: b"pool-part2".to_vec(),
+        }
+        .encode();
+
+        // Both streams reuse ObjectId = 7 concurrently; remapping prevents a
+        // duplicate-start collision in the shared downstream Reassembler.
+        h.inject(&server_line(&data(P1, &p1_start)));
+        h.inject(&server_line(&data(Uuid::nil(), &pool_start)));
+        h.inject(&server_line(&data(P1, &p1_end)));
+        h.inject(&server_line(&data(Uuid::nil(), &pool_end)));
+
+        let mut reassembler = Reassembler::new();
+        let mut completed = Vec::new();
+        for _ in 0..4 {
+            completed.extend(reassembler.feed(&s.recv().await?)?);
+        }
+        assert_eq!(
+            completed,
+            vec![
+                b"p1-part1-p1-part2".to_vec(),
+                b"pool-part1-pool-part2".to_vec(),
+            ]
+        );
+        assert!(reassembler.is_idle());
+        assert!(s.object_ids.is_empty());
+        assert_eq!(s.inbound_bytes, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hostile_fragment_header_announcing_over_limit_fails_closed_immediately() {
+        let (fake, h) = FakePwsh::new();
+        let mut s = OutOfProcSession::new(fake).with_max_queued_bytes(1024);
+        let mut hostile = Vec::with_capacity(FRAGMENT_HEADER_LEN + 3);
+        hostile.extend_from_slice(&1u64.to_be_bytes());
+        hostile.extend_from_slice(&0u64.to_be_bytes());
+        hostile.push(FLAG_START | FLAG_END);
+        hostile.extend_from_slice(&5_000u32.to_be_bytes());
+        hostile.extend_from_slice(b"abc");
+
+        h.inject(&server_line(&data(Uuid::nil(), &hostile)));
+        let err = s.recv().await.unwrap_err();
+        assert!(matches!(err, PsrpError::Protocol(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("PowerShell sent more than 1024 bytes of data that were not received"),
+            "{err}"
+        );
+        let again = s.send(Uuid::nil(), b"a").await.unwrap_err();
+        assert_eq!(again.to_string(), err.to_string());
+    }
+
+    #[tokio::test]
+    async fn partial_fragment_bytes_count_against_queue_limit_and_are_freed_on_close_ack()
+    -> Result<()> {
+        let (fake, h) = FakePwsh::new();
+        let mut s = OutOfProcSession::new(fake).with_max_queued_bytes(1024);
+        s.send(P1, b"x").await?;
+
+        let start_only = Fragment {
+            object_id: 9,
+            fragment_id: 0,
+            start: true,
+            end: false,
+            blob: b"hi".to_vec(),
+        }
+        .encode();
+        h.inject(&server_line(&data(P1, &start_only)));
+        let _ = s.recv().await?;
+        assert!(s.object_ids.contains_key(&(P1, 9)));
+        assert_eq!(s.inbound_bytes, QUEUE_ENTRY_OVERHEAD);
+
+        h.inject(&server_line(&data(P1, &[0xAAu8; 15])));
+        s.send(P1, b"y").await?;
+        assert!(s.partial_fragments.contains_key(&P1));
+        assert_eq!(s.inbound_bytes, 15 + 2 * QUEUE_ENTRY_OVERHEAD);
+
+        // Switching to P2 closes P1; CloseAck(P1) releases P1's partial buffer
+        // and in-flight object-id mapping.
+        s.send(P2, b"z").await?;
+        assert!(!s.partial_fragments.contains_key(&P1));
+        assert!(!s.object_ids.contains_key(&(P1, 9)));
+        assert_eq!(s.inbound_bytes, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_mode_keeps_multiple_commands_open_signals_and_closes_individually()
+    -> Result<()> {
+        let (mut s, h) = session();
+        s.set_concurrent_mode(true);
+        h.set_pipelines_run_forever(true);
+
+        s.send(P1, b"p1").await?;
+        s.send(P2, b"p2").await?;
+        assert_eq!(s.open_commands, vec![P1, P2]);
+        assert!(h.open_pipelines().contains(&P1));
+        assert!(h.open_pipelines().contains(&P2));
+
+        // Signal only P1 and close only P1: P2 stays open on the server.
+        s.signal_command(P1).await?;
+        s.close_command(P1).await?;
+        assert_eq!(s.open_commands, vec![P2]);
+        assert!(!h.open_pipelines().contains(&P1));
+        assert!(h.open_pipelines().contains(&P2));
+
+        // Re-closing an already-closed command is a no-op.
+        s.close_command(P1).await?;
+        s.signal_command(P1).await?;
+
+        s.close_command(P2).await?;
+        assert_eq!(s.open_commands, Vec::<Uuid>::new());
+        s.close().await?;
+        assert!(h.violations().is_empty(), "{:?}", h.violations());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_session_closes_all_open_concurrent_commands_before_pool_close() -> Result<()> {
+        let (mut s, h) = session();
+        s.set_concurrent_mode(true);
+        s.send(P1, b"a").await?;
+        s.send(P2, b"b").await?;
+        assert_eq!(s.open_commands, vec![P1, P2]);
+
+        s.close().await?;
+        assert_eq!(s.open_commands, Vec::<Uuid>::new());
+        let written = h.written();
+        assert_eq!(
+            written[written.len() - 3..],
+            [
+                line(&Packet::Close(P2)),
+                line(&Packet::Close(P1)),
+                line(&Packet::Close(Uuid::nil())),
+            ]
+        );
+        assert!(h.violations().is_empty(), "{:?}", h.violations());
+        Ok(())
     }
 }

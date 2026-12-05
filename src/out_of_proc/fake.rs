@@ -518,6 +518,47 @@ impl FakeHandle {
         lock(&self.state).exited = true;
         self.notify.notify_one();
     }
+
+    /// Emit a `PipelineOutput` value for an open pipeline `pid`, waking any
+    /// waiting reader. Useful for interleaving concurrent pipelines in tests.
+    pub(crate) fn emit_pipeline_output(&self, pid: Uuid, value: PsValue) {
+        {
+            let mut state = lock(&self.state);
+            let rpid = state
+                .pipeline_rpids
+                .get(&pid)
+                .copied()
+                .unwrap_or(state.rpid);
+            let lines = state.message(pid, MessageType::PipelineOutput, rpid, to_clixml(&value));
+            for (text, _) in lines {
+                state.emit(&text);
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    /// Emit a `PipelineState` message for an open pipeline `pid`, waking any
+    /// waiting reader.
+    pub(crate) fn emit_pipeline_state(&self, pid: Uuid, pipeline_state: PipelineState) {
+        {
+            let mut state = lock(&self.state);
+            let rpid = state
+                .pipeline_rpids
+                .get(&pid)
+                .copied()
+                .unwrap_or(state.rpid);
+            let lines = state.pipeline_state(pid, rpid, pipeline_state);
+            for (text, _) in lines {
+                state.emit(&text);
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    /// Snapshot of currently open server-side pipeline UUIDs.
+    pub(crate) fn open_pipelines(&self) -> HashSet<Uuid> {
+        lock(&self.state).open.clone()
+    }
 }
 
 #[cfg(test)]

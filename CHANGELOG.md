@@ -6,6 +6,185 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [5.1.0] — 2026-12-05
+
+Backwards-compatible minor release on the `winrm-rs` 3.x line (Rust 1.100).
+Adds concurrent pipelines (`ConcurrentRunspacePool`, `max_runspaces > 1`),
+real-time pipeline event streaming (`PipelineHandle::next_event` /
+`PipelineEvent`), real PowerShell `PsHost` callbacks (`HostInfo`, #52),
+ergonomic builders and synchronous pool reuse (`RunspacePoolBuilder`,
+`BlockingRunspacePool`, `PsValue` conversions), SSH agent authentication
+(`SshAuth::Agent`), an opt-in `<Ref>`-preserving CLIXML graph codec
+(`ClixmlGraph`), and opt-in `kerberos` and `credssp` Cargo features forwarded
+directly to `winrm-rs`.
+
+### Added
+
+- **Opt-in `kerberos` and `credssp` WinRM authentication features**:
+  - Added Cargo features `kerberos = ["winrm-rs/kerberos"]` and
+    `credssp = ["winrm-rs/credssp"]` so callers can enable Kerberos
+    (`cross-krb5` / system `libkrb5`) or CredSSP double-hop delegation
+    (`openssl` / system `libssl`, verified HTTPS only) directly on `psrp-rs`
+    without adding a direct `winrm-rs` dependency.
+  - Default, `ssh`, and `serde` builds remain free of system C libraries
+    (only transitive `ring`) and free of `aws-lc-sys`.
+- **Opt-in `<Ref>`-preserving CLIXML graph codec (`ClixmlGraph`)**:
+  - New types `ClixmlGraph`, `NodeId`, `GraphObject`, and `GraphValue`
+    (`#[non_exhaustive]`, redacting `SecureString` in `Debug`), plus
+    `parse_clixml_graph`, `parse_clixml_graph_with_limit`, and `to_clixml_graph`
+    in `psrp_rs::clixml` (all re-exported at crate root), leaving the default
+    tree-based `PsValue` / `parse_clixml` / `to_clixml` API unchanged.
+  - Allocates one arena `NodeId` per `<Obj>` before decoding its body,
+    preserving both shared DAG diamonds (`[Ref(0), Ref(0)]`) and true cycles
+    (`0 -> 0`, `0 -> 1 -> 0`) in `O(V + E)` memory under `MAX_NESTING_DEPTH`,
+    `DEFAULT_MAX_DECODED_SIZE`, and `<TNRef>` budgets.
+  - Iterative heap-stack encoder (`to_clixml_graph`) emits `<Ref RefId="…"/>`
+    for shared and cyclic edges and `<TNRef RefId="…"/>` for repeated type-name
+    hierarchies with zero recursion.
+  - Graph inspection and conversion helpers: `has_cycles`, `has_shared_refs`,
+    `ref_count`, `from_ps_value` / `from_ps_values`, and budget-bounded
+    `to_ps_values` / `to_ps_values_with_limit`.
+- **Concurrent pipelines (`max_runspaces > 1`)**:
+  - New `ConcurrentRunspacePool` and `ConcurrentPipelineHandle` in
+    `psrp_rs::concurrent` (re-exported at crate root), multiplexing up to
+    `max_runspaces` concurrent pipelines over a single WinRM or SSH session
+    while leaving `SharedRunspacePool` untouched for full backwards
+    compatibility.
+  - `ConcurrentRunspacePool::new` spawns a background driver on Tokio for any
+    `'static` transport (`SshPsrpTransport`, `WinrmPsrpTransport<'static>`), and
+    `ConcurrentRunspacePool::scope` drives a pool on the caller's task with no
+    `'static` bound (supporting stack-local `WinrmClient` / `WinrmPsrpTransport<'c>`)
+    and closes the server-side shell automatically on exit.
+  - Enforces `max_runspaces` via a cancellable semaphore (`start_pipeline_with_cancel`),
+    supports per-pipeline input streaming (`write_input` / `end_input`), real-time
+    event streaming (`next_event` / `next_event_with_cancel`), independent
+    single-pipeline cancellation, non-blocking concurrent `PsHost` callbacks,
+    coalesced `request_session_key`, `encrypt_secure_string` /
+    `decrypt_secure_string`, concurrent `get_command_metadata`, and
+    per-pipeline channel + overflow buffering bounded by
+    `ReceiveLimits::max_pipeline_size` to prevent head-of-line deadlocks.
+  - Multi-command transport support: `WinrmPsrpTransport` manages per-command
+    WS-Man `CommandId`s, independent `Receive` long-poll streams, independent
+    `Reassembler`s, asynchronous background draining of abandoned commands, and
+    per-command stop signals polled concurrently alongside the pool shell
+    stream; `OutOfProcTransport` / `SshPsrpTransport` keep multiple
+    `<Command PSGuid='…'/>` commands open over one SSH channel with per-pipeline
+    `Reassembler` fault isolation while preserving strict stop-and-wait `*Ack`
+    framing and per-command `<Signal>` / `<Close>`.
+  - Backwards-compatible defaulted `PsrpTransport` hooks (`set_concurrent_mode`,
+    `recv_next_chunk`, `signal_stop_pipeline`, `close_pipeline`,
+    `abandon_pipeline_by_id`) and `#[non_exhaustive]` `RecvChunk` enum.
+  - Added executable example `examples/concurrent.rs` and `#[ignore]` live
+    integration tests `live_winrm_concurrent_pipelines` and
+    `live_ssh_concurrent_pipelines`.
+- **Real PowerShell `PsHost` callbacks (`HostInfo`, MS-PSRP §2.2.3.14, #52)**:
+  - New types `HostInfo`, `HostDefaultData`, `Coordinates`, `Size`, and
+    `ConsoleColor` in `psrp_rs::host` (re-exported at crate root), and
+    `clixml::ps_host_info`.
+  - `PsHost::host_info` defaults to `HostInfo::interactive()` (with
+    `_isHostNull = false`, `_isHostUINull = false`, `_isHostRawUINull = false`,
+    `_useRunspaceHost = false`, and `_hostDefaultData` carrying all 10 raw-UI
+    entries); `NoInteractionHost` overrides it to `HostInfo::null()`, keeping
+    existing pools that configure no custom host byte-for-byte unchanged.
+  - `InitRunspacePool` and `CreatePipeline` emit the pool's `HostInfo`, and
+    `RunspacePool::build_creation_fragments_with_host_info` /
+    `RunspacePoolStateMachine::with_host_info` expose it on the lower-level
+    APIs.
+  - Added the `live_host_write_host_and_read_host` `#[ignore]` integration test
+    in `tests/integration_real.rs`.
+- **Real-time pipeline output streaming**:
+  - New `PipelineEvent` enum (`Output`, `Error`, `Warning`, `Verbose`, `Debug`,
+    `Information`, `Progress`, `State`).
+  - `PipelineHandle::next_event` and `PipelineHandle::next_event_with_cancel`
+    yield stream values and state transitions incrementally as they arrive,
+    dispatching `PsHost` callbacks and enforcing `ReceiveLimits::max_pipeline_size`
+    throughout. `Pipeline::run_all_streams*` and `PipelineHandle::collect*` are
+    rebased on the same receive loop.
+- **Non-breaking API ergonomics**:
+  - `RunspacePool::open_winrm(&client, host)` and `RunspacePool::open_ssh(config)`
+    (`ssh` feature) open a default pool in one call without turbofish.
+  - `RunspacePoolBuilder` configures `min_runspaces`, `max_runspaces`,
+    `host(Box<dyn PsHost>)`, `host_arc`, `host_info`, and `receive_limits(...)`
+    applied **before** the opening handshake starts.
+  - `PsValue` implements `From<T>` for `&str`, `String`, `bool`, `char`,
+    `i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `Vec<u8>`,
+    `&[u8]`, `Uuid`, `PsObject`, and `Vec<PsValue>`; `Display` (always rendering
+    `PsValue::SecureString` as `<SecureString>`); and accessors `is_null`,
+    `as_u32`, `as_u64`, `as_f64`, `as_list`, `as_dict`, and `as_object`.
+  - `Command::with_param` and `Command::with_arg` accept any `impl Into<PsValue>`.
+  - `BlockingRunspacePool` (`psrp_rs::blocking::BlockingRunspacePool`, also
+    re-exported at crate root) keeps a synchronous runspace pool alive across
+    multiple `run_script` / `run_pipeline` calls (`open_winrm`, `open_ssh`,
+    `open_with_transport`, `open_with_builder`, `close`).
+  - `BufferedHost::with_max_bytes` caps captured host output (default 16 MiB,
+    `BufferedHost::DEFAULT_MAX_BYTES`) so a chatty server cannot exhaust client
+    memory via `Write-Host`.
+  - Executable examples: `examples/winrm_basic.rs`, `examples/ssh_basic.rs`
+    (`--features ssh`), and `examples/streaming.rs`.
+- **SSH agent authentication (`SshAuth::Agent`, `ssh` feature)**:
+  - Connects via `SSH_AUTH_SOCK` on Unix and the OpenSSH named pipe
+    (`\\.\pipe\openssh-ssh-agent`) with fallback to Pageant on Windows.
+  - Performs best-effort `session-bind@openssh.com` for destination-constrained
+    keys, caps agent identities tried at 64, iterates both public keys and
+    OpenSSH certificates, negotiates RFC 8332 RSA-SHA2 once for RSA identities
+    (refusing silent downgrade to legacy `ssh-rsa` SHA-1), stops early when the
+    server disallows `publickey`, and enforces a finite non-zero
+    `SshConfig::connect_timeout` across every step.
+
+### Changed
+
+- Upgraded `rsa` to `0.10.0` (`pkcs1v15`, eliminating `RUSTSEC-2023-0071`),
+  `rand` to `0.10`, and `russh` to `0.65.4` (keeping `ring`, zero
+  `aws-lc-sys`).
+- Wired public `cargo-vet` audit registries (`mozilla`, `bytecode-alliance`,
+  `isrg`, `google`) and made the CI `cargo vet` check blocking alongside the
+  85 % `--all-features` line-coverage gate.
+
+### Fixed / Security
+
+- **SSH transport hardening**: `HostKeyPolicy::default()` fails closed when
+  neither `HOME` nor `USERPROFILE` resolves to an absolute path and rejects
+  empty `known_hosts` paths; `connect_timeout` is enforced as a single shared
+  deadline across TCP connect, SSH handshake, authentication, and subsystem
+  startup with 30 s keepalives; outer IPv6 brackets are stripped before dialing
+  via `russh::client::connect`; RSA private-key auth negotiates RFC 8332
+  RSA-SHA2 via `best_supported_rsa_hash()`; hashed `known_hosts` verification
+  uses `hmac::Mac::verify_slice` and `black_box`-hardened constant-time
+  comparison.
+- **MS-PSRP protocol, CLIXML, parser, and transport alignment**:
+  - Corrected MS-PSRP §2.2.1 message type codes for `ConnectRunspacePool`
+    (`0x0001_0008`), `RunspacePoolInitData` (`0x0002_100B`), and
+    `ResetRunspaceState` (`0x0002_100C`), stopped emitting the non-standard
+    `CloseRunspacePool` wire message from `close()` (retaining the enum variant
+    for SemVer), and validated pool state preconditions before transitions and
+    pipeline/metadata calls.
+  - CLIXML codec now decodes `<ToString>`, unwraps `<Objs>` roots, preserves
+    `<MS>`/`<Props>` alongside `<LST>`/`<DCT>`, handles self-closing elements
+    and `<Ref/>`, emits XSD/MS-PSRP `INF`/`-INF` for floats, rejects signed hex
+    in `_xHHHH_` escapes, and bounds debug stack usage on deeply nested input.
+  - Tracked WinRM command IDs per pipeline, escaped SOAP fault fields in logs,
+    demultiplexed OutOfProc `<Data>` payloads per `PSGuid`, parsed
+    `CommandMetadata` parameters from both `Dict` and `List`, unwrapped
+    `ProgressRecord` `<Record>` envelopes, and extracted `FieldDescription`
+    names in `HostMethodId::Prompt`.
+- `*HostResponse` error responses (`me`) now serialize the full PowerShell
+  `ErrorRecord` wire shape expected by `RemoteHostEncoder.DecodeException` /
+  `ErrorRecord.FromPSObjectForRemoting` so rejecting interactive host calls
+  (e.g. `Read-Host` on `BufferedHost`) surfaces a normal `RemoteException`
+  instead of a deserialization fault.
+- Enabled `aes`'s `zeroize` feature directly so expanded AES-256 round keys are
+  wiped on drop in WinRM-only default builds as well as `--features ssh`.
+- Eliminated `SessionKey` clones across `.await` points in `RunspacePool`
+  deferred host response flushing and dropped `SshAuth` secrets before channel
+  and subsystem setup in `SshPsrpTransport::connect`.
+- `RunspacePoolBuilder::open` and `open_from_transport` now close the transport
+  shell if runspace bounds validation fails.
+- Cancellation racing against natural `Completed` / `Disconnected` delivery in
+  `PipelineHandle::next_event_with_cancel` now consistently returns
+  `Err(PsrpError::Cancelled)` instead of silently truncated output, and
+  post-cancel drain messages no longer deplete the cumulative pipeline decode
+  budget.
+
 ## [5.0.0] — 2026-11-15
 
 `winrm-rs` 3.0.0 or later is now required. The `AuthMethod`,
@@ -1097,7 +1276,8 @@ as well as everything below.
 - Fragment layer, message header, basic CLIXML primitives, runspace
   pool, pipeline builder, transport trait, live Vagrant integration.
 
-[Unreleased]: https://github.com/muchiny/psrp-rs/compare/v5.0.0...HEAD
+[Unreleased]: https://github.com/muchiny/psrp-rs/compare/v5.1.0...HEAD
+[5.1.0]: https://github.com/muchiny/psrp-rs/compare/v5.0.0...v5.1.0
 [5.0.0]: https://github.com/muchiny/psrp-rs/compare/v4.0.0...v5.0.0
 [4.0.0]: https://github.com/muchiny/psrp-rs/compare/v3.1.0...v4.0.0
 [3.1.0]: https://github.com/muchiny/psrp-rs/compare/v3.0.0...v3.1.0

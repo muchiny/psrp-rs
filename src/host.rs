@@ -21,6 +21,227 @@ use async_trait::async_trait;
 use crate::clixml::PsValue;
 use crate::error::{PsrpError, Result};
 
+/// Coordinates in a PowerShell host screen buffer (`System.Management.Automation.Host.Coordinates`,
+/// MS-PSRP §2.2.3.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Coordinates {
+    /// Column index (`0` is the leftmost column).
+    pub x: i32,
+    /// Row index (`0` is the topmost row).
+    pub y: i32,
+}
+
+impl Coordinates {
+    /// Create a new `(x, y)` coordinate pair.
+    #[must_use]
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Width and height of a PowerShell host buffer or window
+/// (`System.Management.Automation.Host.Size`, MS-PSRP §2.2.3.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Size {
+    /// Width in character cells.
+    pub width: i32,
+    /// Height in character cells.
+    pub height: i32,
+}
+
+impl Size {
+    /// Create a new `(width, height)` size.
+    #[must_use]
+    pub const fn new(width: i32, height: i32) -> Self {
+        Self { width, height }
+    }
+}
+
+/// Console colour values matching .NET `System.ConsoleColor`
+/// (MS-PSRP §2.2.3.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleColor {
+    Black,
+    DarkBlue,
+    DarkGreen,
+    DarkCyan,
+    DarkRed,
+    DarkMagenta,
+    DarkYellow,
+    Gray,
+    DarkGray,
+    Blue,
+    Green,
+    Cyan,
+    Red,
+    Magenta,
+    Yellow,
+    White,
+}
+
+impl ConsoleColor {
+    /// Encode as the integer value of .NET `System.ConsoleColor`.
+    #[must_use]
+    pub const fn to_i32(self) -> i32 {
+        match self {
+            Self::Black => 0,
+            Self::DarkBlue => 1,
+            Self::DarkGreen => 2,
+            Self::DarkCyan => 3,
+            Self::DarkRed => 4,
+            Self::DarkMagenta => 5,
+            Self::DarkYellow => 6,
+            Self::Gray => 7,
+            Self::DarkGray => 8,
+            Self::Blue => 9,
+            Self::Green => 10,
+            Self::Cyan => 11,
+            Self::Red => 12,
+            Self::Magenta => 13,
+            Self::Yellow => 14,
+            Self::White => 15,
+        }
+    }
+}
+
+/// Default raw-UI values advertised in `HostInfo._hostDefaultData`
+/// (MS-PSRP §2.2.3.14).
+///
+/// The server caches these values in its `ServerRemoteHostRawUserInterface`
+/// so cmdlets such as `Write-Host`, `Read-Host`, `Out-Host`, and
+/// `Format-Table` can inspect terminal colours and geometry without making
+/// synchronous getter callbacks for every property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDefaultData {
+    /// Default text colour (key `0`).
+    pub foreground_color: ConsoleColor,
+    /// Default background colour (key `1`).
+    pub background_color: ConsoleColor,
+    /// Cursor position in the screen buffer (key `2`).
+    pub cursor_position: Coordinates,
+    /// Top-left position of the viewport window (key `3`).
+    pub window_position: Coordinates,
+    /// Cursor height as a percentage from `1` to `100` (key `4`).
+    pub cursor_size: i32,
+    /// Total screen buffer dimensions (key `5`).
+    pub buffer_size: Size,
+    /// Visible window dimensions (key `6`).
+    pub window_size: Size,
+    /// Maximum window dimensions given the current buffer (key `7`).
+    pub max_window_size: Size,
+    /// Maximum physical window dimensions (key `8`).
+    pub max_physical_window_size: Size,
+    /// Window title text (key `9`).
+    pub window_title: String,
+}
+
+impl Default for HostDefaultData {
+    fn default() -> Self {
+        Self {
+            foreground_color: ConsoleColor::Gray,
+            background_color: ConsoleColor::Black,
+            cursor_position: Coordinates::new(0, 0),
+            window_position: Coordinates::new(0, 0),
+            cursor_size: 25,
+            buffer_size: Size::new(120, 3000),
+            window_size: Size::new(120, 50),
+            max_window_size: Size::new(120, 50),
+            max_physical_window_size: Size::new(120, 50),
+            window_title: String::new(),
+        }
+    }
+}
+
+/// Client host capabilities advertised in `InitRunspacePool` and
+/// `CreatePipeline` messages (MS-PSRP §2.2.3.14).
+///
+/// When [`is_host_null`](Self::is_host_null) is `true` ([`HostInfo::null`]),
+/// PowerShell treats the client as headless and never emits host callbacks.
+/// When `false` ([`HostInfo::interactive`]), PowerShell constructs a
+/// `ServerRemoteHost` and forwards `Write-Host`, `Read-Host`, prompts, and
+/// credential requests to the pool's [`PsHost`].
+///
+/// # Field invariants
+///
+/// Prefer the constructors [`HostInfo::null`], [`HostInfo::interactive`], and
+/// [`HostInfo::with_default_data`]. When constructing a value manually:
+///
+/// * If `is_host_ui_null` is `false`, `is_host_null` must also be `false`.
+/// * If `is_host_raw_ui_null` is `false`, both `is_host_null` and
+///   `is_host_ui_null` must be `false`, and `host_default_data` should be
+///   `Some(_)` (PowerShell's `ServerRemoteHostRawUserInterface` expects cached
+///   raw-UI values when RawUI is advertised).
+/// * [`HostDefaultData::cursor_size`] should be in `1..=100`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "MS-PSRP §2.2.3.14 defines HostInfo with these four wire booleans"
+)]
+pub struct HostInfo {
+    /// `_isHostNull`: whether the client has no `PSHost`.
+    pub is_host_null: bool,
+    /// `_isHostUINull`: whether the client has no `PSHostUserInterface`.
+    pub is_host_ui_null: bool,
+    /// `_isHostRawUINull`: whether the client has no `PSHostRawUserInterface`.
+    pub is_host_raw_ui_null: bool,
+    /// `_useRunspaceHost`: when `true` in `CreatePipeline`, reuse the
+    /// runspace pool's `HostInfo`.
+    pub use_runspace_host: bool,
+    /// `_hostDefaultData`: cached raw-UI properties (sent when present).
+    pub host_default_data: Option<HostDefaultData>,
+}
+
+impl HostInfo {
+    /// A null host (`_isHostNull = true`, `_isHostUINull = true`,
+    /// `_isHostRawUINull = true`, `_useRunspaceHost = true`, no default data).
+    ///
+    /// Matches [`crate::clixml::ps_host_info_null`] and keeps PowerShell from
+    /// issuing host callbacks.
+    #[must_use]
+    pub const fn null() -> Self {
+        Self {
+            is_host_null: true,
+            is_host_ui_null: true,
+            is_host_raw_ui_null: true,
+            use_runspace_host: true,
+            host_default_data: None,
+        }
+    }
+
+    /// A full host advertising UI and RawUI support with sensible terminal
+    /// defaults (`_isHostNull = false`, `_isHostUINull = false`,
+    /// `_isHostRawUINull = false`, `_useRunspaceHost = false`,
+    /// `_hostDefaultData = Some(HostDefaultData::default())`).
+    #[must_use]
+    pub fn interactive() -> Self {
+        Self::with_default_data(HostDefaultData::default())
+    }
+
+    /// A full host with custom [`HostDefaultData`].
+    #[must_use]
+    pub fn with_default_data(data: HostDefaultData) -> Self {
+        Self {
+            is_host_null: false,
+            is_host_ui_null: false,
+            is_host_raw_ui_null: false,
+            use_runspace_host: false,
+            host_default_data: Some(data),
+        }
+    }
+
+    /// True if this `HostInfo` advertises no host (`_isHostNull == true`).
+    #[must_use]
+    pub const fn is_null(&self) -> bool {
+        self.is_host_null
+    }
+}
+
+impl Default for HostInfo {
+    fn default() -> Self {
+        Self::null()
+    }
+}
+
 /// Reason passed to [`PsHost::rejection_for`] when the default host
 /// rejects an interactive call. Callers can match on it to produce
 /// user-friendly diagnostics.
@@ -110,6 +331,17 @@ pub trait PsHost: Send + Sync {
             "this host does not support {kind:?} — implement PsHost to handle it"
         ))
     }
+
+    /// Host capabilities advertised to the server in `InitRunspacePool` and
+    /// `CreatePipeline` (MS-PSRP §2.2.3.14).
+    ///
+    /// Defaults to [`HostInfo::interactive`], so any custom [`PsHost`] (or
+    /// [`BufferedHost`]) receives real `Write-Host`, `Read-Host`, and prompt
+    /// callbacks from PowerShell. [`NoInteractionHost`] overrides this to
+    /// [`HostInfo::null`].
+    fn host_info(&self) -> HostInfo {
+        HostInfo::interactive()
+    }
 }
 
 /// A host that rejects every interactive call with an error and silently
@@ -119,29 +351,83 @@ pub trait PsHost: Send + Sync {
 pub struct NoInteractionHost;
 
 #[async_trait]
-impl PsHost for NoInteractionHost {}
+impl PsHost for NoInteractionHost {
+    fn host_info(&self) -> HostInfo {
+        HostInfo::null()
+    }
+}
 
 /// A host that captures every write into shared buffers and rejects
-/// every interactive read. Useful in tests.
-#[derive(Debug, Clone, Default)]
+/// every interactive read. Useful in tests and non-interactive tools that want
+/// to capture `Write-Host` output.
+///
+/// Total buffered text across all streams is capped (default
+/// [`BufferedHost::DEFAULT_MAX_BYTES`], 16 MiB) so a chatty or hostile remote
+/// server cannot exhaust client memory via `Write-Host` callbacks; writes that
+/// would exceed the cap are silently dropped.
+#[derive(Debug, Clone)]
 pub struct BufferedHost {
     inner: std::sync::Arc<std::sync::Mutex<BufferedHostInner>>,
 }
 
-#[derive(Debug, Default)]
+impl Default for BufferedHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug)]
 struct BufferedHostInner {
     pub lines: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub verbose: Vec<String>,
     pub debug: Vec<String>,
+    buffered_bytes: usize,
+    max_bytes: usize,
+}
+
+impl BufferedHostInner {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            warnings: Vec::new(),
+            errors: Vec::new(),
+            verbose: Vec::new(),
+            debug: Vec::new(),
+            buffered_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn try_push(buf_bytes: &mut usize, max_bytes: usize, target: &mut Vec<String>, text: &str) {
+        let next = buf_bytes.saturating_add(text.len());
+        if next > max_bytes {
+            return;
+        }
+        *buf_bytes = next;
+        target.push(text.to_string());
+    }
 }
 
 impl BufferedHost {
-    /// Create an empty buffered host.
+    /// Default total byte cap across all captured streams (16 MiB).
+    pub const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    /// Create an empty buffered host with the default [`Self::DEFAULT_MAX_BYTES`]
+    /// memory cap.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_bytes(Self::DEFAULT_MAX_BYTES)
+    }
+
+    /// Create an empty buffered host capping total captured text across all
+    /// streams to `max_bytes`.
+    #[must_use]
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(BufferedHostInner::new(max_bytes))),
+        }
     }
 
     /// Snapshot of everything written to the "write line" stream.
@@ -178,46 +464,82 @@ impl BufferedHost {
 #[async_trait]
 impl PsHost for BufferedHost {
     async fn write_line(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lines
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.lines,
+            text,
+        );
     }
     async fn write(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lines
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.lines,
+            text,
+        );
     }
     async fn write_error_line(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .errors
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.errors,
+            text,
+        );
     }
     async fn write_warning_line(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .warnings
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.warnings,
+            text,
+        );
     }
     async fn write_verbose_line(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .verbose
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.verbose,
+            text,
+        );
     }
     async fn write_debug_line(&self, text: &str) {
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .debug
-            .push(text.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *guard;
+        BufferedHostInner::try_push(
+            &mut inner.buffered_bytes,
+            inner.max_bytes,
+            &mut inner.debug,
+            text,
+        );
     }
 }
 
@@ -356,6 +678,29 @@ const WRITE2: i64 = 14;
 /// `PromptForCredential1`, then the credential types and options.
 const PROMPT_FOR_CREDENTIAL2: i64 = 25;
 
+fn unwrap_list(value: &PsValue) -> Option<&[PsValue]> {
+    match value {
+        PsValue::List(list) => Some(list.as_slice()),
+        PsValue::Object(obj) => match obj.get("_value") {
+            Some(PsValue::List(list)) => Some(list.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn field_description_name(value: &PsValue) -> Option<String> {
+    if let PsValue::Object(obj) = value {
+        for key in ["name", "Name", "label", "Label"] {
+            if let Some(s) = obj.get(key).and_then(PsValue::as_str) {
+                return Some(s.to_string());
+            }
+        }
+        return None;
+    }
+    value.as_str().map(str::to_string)
+}
+
 /// Dispatch a host method call to a [`PsHost`] implementation.
 ///
 /// `mi` is the method id extracted from the PSRP `*HostCall` message,
@@ -405,17 +750,19 @@ pub async fn dispatch_host_call(
         HostMethodId::PromptForChoice => {
             let caption = mp.first().and_then(PsValue::as_str).unwrap_or_default();
             let message = mp.get(1).and_then(PsValue::as_str).unwrap_or_default();
-            let choices: Vec<(String, String)> = match mp.get(2) {
-                Some(PsValue::List(list)) => list
+            let choices: Vec<(String, String)> = match mp.get(2).and_then(unwrap_list) {
+                Some(list) => list
                     .iter()
                     .filter_map(|v| {
                         v.properties().map(|p| {
                             (
                                 p.get("Label")
+                                    .or_else(|| p.get("label"))
                                     .and_then(PsValue::as_str)
                                     .unwrap_or("")
                                     .to_string(),
                                 p.get("HelpMessage")
+                                    .or_else(|| p.get("helpMessage"))
                                     .and_then(PsValue::as_str)
                                     .unwrap_or("")
                                     .to_string(),
@@ -423,7 +770,7 @@ pub async fn dispatch_host_call(
                         })
                     })
                     .collect(),
-                _ => Vec::new(),
+                None => Vec::new(),
             };
             let default = mp.get(3).and_then(PsValue::as_i32).unwrap_or(0);
             let choice = host
@@ -434,16 +781,21 @@ pub async fn dispatch_host_call(
         HostMethodId::Prompt => {
             let caption = mp.first().and_then(PsValue::as_str).unwrap_or_default();
             let message = mp.get(1).and_then(PsValue::as_str).unwrap_or_default();
-            // The `fields` argument in PSRP is a list of FieldDescription objects.
-            let fields: Vec<String> = match mp.get(2) {
-                Some(PsValue::List(list)) => list
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect(),
-                _ => Vec::new(),
+            // The `fields` argument in PSRP is a list of FieldDescription objects
+            // (typically wrapped in `<Obj><LST>…</LST></Obj>` on the wire).
+            let fields: Vec<String> = match mp.get(2).and_then(unwrap_list) {
+                Some(list) => list.iter().filter_map(field_description_name).collect(),
+                None => Vec::new(),
             };
             let out = host.prompt(caption, message, &fields).await?;
-            Ok(Some(PsValue::List(out)))
+            // MS-PSRP §2.2.3.17: `Prompt` returns `Dictionary<string, PSObject>`
+            // keyed by field name.
+            let entries: Vec<(PsValue, PsValue)> = fields
+                .into_iter()
+                .zip(out)
+                .map(|(name, val)| (PsValue::String(name), val))
+                .collect();
+            Ok(Some(PsValue::Dict(entries)))
         }
         HostMethodId::PromptForCredential | HostMethodId::Other(PROMPT_FOR_CREDENTIAL2) => {
             let caption = mp.first().and_then(PsValue::as_str).unwrap_or_default();
@@ -898,10 +1250,13 @@ mod tests {
         .await
         .unwrap();
         match out {
-            Some(PsValue::List(items)) => {
-                assert_eq!(items, vec![PsValue::String("ok".into())]);
+            Some(PsValue::Dict(entries)) => {
+                assert_eq!(
+                    entries,
+                    vec![(PsValue::String("f1".into()), PsValue::String("ok".into()))]
+                );
             }
-            _ => panic!("expected list"),
+            other => panic!("expected dict, got {other:?}"),
         }
     }
 
@@ -1050,7 +1405,103 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out, Some(PsValue::List(vec![])));
+        assert_eq!(out, Some(PsValue::Dict(vec![])));
+    }
+
+    #[tokio::test]
+    async fn dispatch_prompt_for_choice_from_real_clixml() {
+        use async_trait::async_trait;
+        struct Chooser;
+        #[async_trait]
+        impl PsHost for Chooser {
+            async fn prompt_for_choice(
+                &self,
+                caption: &str,
+                message: &str,
+                choices: &[(String, String)],
+                default: i32,
+            ) -> Result<i32> {
+                assert_eq!(caption, "Confirm");
+                assert_eq!(message, "Proceed?");
+                assert_eq!(
+                    choices,
+                    &[
+                        ("&Yes".to_string(), "Continue".to_string()),
+                        ("&No".to_string(), "Abort".to_string()),
+                    ]
+                );
+                assert_eq!(default, 0);
+                Ok(0)
+            }
+        }
+
+        let xml = concat!(
+            r#"<Obj RefId="0"><LST>"#,
+            "<S>Confirm</S><S>Proceed?</S>",
+            r#"<Obj RefId="1"><LST>"#,
+            r#"<Obj RefId="2"><MS><S N="label">&amp;Yes</S><S N="helpMessage">Continue</S></MS></Obj>"#,
+            r#"<Obj RefId="3"><MS><S N="Label">&amp;No</S><S N="HelpMessage">Abort</S></MS></Obj>"#,
+            "</LST></Obj>",
+            "<I32>0</I32>",
+            "</LST></Obj>",
+        );
+        let parsed = crate::clixml::parse_clixml(xml).unwrap();
+        let mp = unwrap_list(&parsed[0]).unwrap();
+        let out = dispatch_host_call(&Chooser, HostMethodId::PromptForChoice, mp)
+            .await
+            .unwrap();
+        assert_eq!(out, Some(PsValue::I32(0)));
+    }
+
+    #[tokio::test]
+    async fn dispatch_prompt_from_real_clixml_field_descriptions() {
+        use async_trait::async_trait;
+        struct Prompter;
+        #[async_trait]
+        impl PsHost for Prompter {
+            async fn prompt(
+                &self,
+                caption: &str,
+                message: &str,
+                fields: &[String],
+            ) -> Result<Vec<PsValue>> {
+                assert_eq!(caption, "Inputs");
+                assert_eq!(message, "Fill in");
+                assert_eq!(fields, &["User".to_string(), "Region".to_string()]);
+                Ok(vec![
+                    PsValue::String("alice".into()),
+                    PsValue::String("eu-west".into()),
+                ])
+            }
+        }
+
+        let xml = concat!(
+            r#"<Obj RefId="0"><LST>"#,
+            "<S>Inputs</S><S>Fill in</S>",
+            r#"<Obj RefId="1"><LST>"#,
+            r#"<Obj RefId="2"><MS><S N="name">User</S><S N="label">Username</S></MS></Obj>"#,
+            r#"<Obj RefId="3"><MS><S N="Label">Region</S></MS></Obj>"#,
+            "</LST></Obj>",
+            "</LST></Obj>",
+        );
+        let parsed = crate::clixml::parse_clixml(xml).unwrap();
+        let mp = unwrap_list(&parsed[0]).unwrap();
+        let out = dispatch_host_call(&Prompter, HostMethodId::Prompt, mp)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            Some(PsValue::Dict(vec![
+                (
+                    PsValue::String("User".into()),
+                    PsValue::String("alice".into())
+                ),
+                (
+                    PsValue::String("Region".into()),
+                    PsValue::String("eu-west".into())
+                ),
+            ]))
+        );
     }
 
     #[test]
@@ -1067,5 +1518,72 @@ mod tests {
         ] {
             let _ = format!("{k:?}");
         }
+    }
+
+    #[test]
+    fn host_info_defaults_and_console_colors() {
+        let null = HostInfo::default();
+        assert_eq!(null, HostInfo::null());
+        assert!(null.is_null());
+        assert!(null.is_host_null);
+        assert!(null.is_host_ui_null);
+        assert!(null.is_host_raw_ui_null);
+        assert!(null.use_runspace_host);
+        assert!(null.host_default_data.is_none());
+
+        let interactive = HostInfo::interactive();
+        assert!(!interactive.is_null());
+        assert!(!interactive.is_host_null);
+        assert!(!interactive.is_host_ui_null);
+        assert!(!interactive.is_host_raw_ui_null);
+        assert!(!interactive.use_runspace_host);
+        let data = interactive.host_default_data.as_ref().unwrap();
+        assert_eq!(data.foreground_color, ConsoleColor::Gray);
+        assert_eq!(data.background_color, ConsoleColor::Black);
+        assert_eq!(data.cursor_position, Coordinates::new(0, 0));
+        assert_eq!(data.window_position, Coordinates::new(0, 0));
+        assert_eq!(data.cursor_size, 25);
+        assert_eq!(data.buffer_size, Size::new(120, 3000));
+        assert_eq!(data.window_size, Size::new(120, 50));
+        assert_eq!(data.max_window_size, Size::new(120, 50));
+        assert_eq!(data.max_physical_window_size, Size::new(120, 50));
+        assert_eq!(data.window_title, "");
+
+        assert_eq!(NoInteractionHost.host_info(), HostInfo::null());
+        assert_eq!(BufferedHost::new().host_info(), HostInfo::interactive());
+
+        let colors = [
+            (ConsoleColor::Black, 0),
+            (ConsoleColor::DarkBlue, 1),
+            (ConsoleColor::DarkGreen, 2),
+            (ConsoleColor::DarkCyan, 3),
+            (ConsoleColor::DarkRed, 4),
+            (ConsoleColor::DarkMagenta, 5),
+            (ConsoleColor::DarkYellow, 6),
+            (ConsoleColor::Gray, 7),
+            (ConsoleColor::DarkGray, 8),
+            (ConsoleColor::Blue, 9),
+            (ConsoleColor::Green, 10),
+            (ConsoleColor::Cyan, 11),
+            (ConsoleColor::Red, 12),
+            (ConsoleColor::Magenta, 13),
+            (ConsoleColor::Yellow, 14),
+            (ConsoleColor::White, 15),
+        ];
+        for (color, expected) in colors {
+            assert_eq!(color.to_i32(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_host_respects_max_bytes_cap() {
+        let h = BufferedHost::with_max_bytes(10);
+        h.write_line("12345").await; // 5 bytes
+        h.write_warning_line("67890").await; // 10 bytes total — accepted
+        h.write_line("overflow").await; // 18 > 10 — dropped
+        h.write_error_line("x").await; // 11 > 10 — dropped
+        assert_eq!(h.lines(), vec!["12345".to_string()]);
+        assert_eq!(h.warnings(), vec!["67890".to_string()]);
+        assert_eq!(h.errors(), Vec::<String>::new());
     }
 }

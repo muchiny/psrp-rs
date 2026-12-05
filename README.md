@@ -8,7 +8,7 @@ Async [PowerShell Remoting Protocol (MS-PSRP)](https://learn.microsoft.com/en-us
 [![MSRV](https://img.shields.io/badge/MSRV-1.100-blue.svg)](https://blog.rust-lang.org/)
 
 ```rust
-use psrp_rs::{RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials, WinrmPsrpTransport};
+use psrp_rs::{RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,13 +20,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         WinrmCredentials::new("administrator", "secret", ""),
     )?;
 
-    let (rpid, creation) = RunspacePool::<WinrmPsrpTransport>::build_creation_fragments(1, 1)?;
-    let transport = WinrmPsrpTransport::open(&client, "win-server", &creation).await?;
-    let mut pool = RunspacePool::open_from_transport(transport, rpid, 1, 1).await?;
+    let mut pool = RunspacePool::open_winrm(&client, "win-server").await?;
 
     let objects = pool.run_script("Get-Process | Select-Object -First 5 Name, Id").await?;
     for obj in objects {
-        println!("{obj:?}");
+        println!("{obj}");
     }
 
     pool.close().await?;
@@ -36,21 +34,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Features
 
-- **Typed PowerShell objects** -- Output stream returns `PsValue` / `PsObject` with properties, not raw strings
-- **All 7 PSRP streams** -- Output, Error, Warning, Verbose, Debug, Information, Progress, each isolated
-- **Pipeline builder** -- compose multi-command pipelines with named parameters, positional arguments, and switches
+- **Typed PowerShell objects & `<Ref>` graphs** -- Output stream returns `PsValue` / `PsObject` with properties, not raw strings; opt-in `ClixmlGraph` (`parse_clixml_graph` / `to_clixml_graph`) preserves shared `<Ref>` object identity and cycles in `O(V + E)` memory
+- **All 7 PSRP streams & real-time streaming** -- Output, Error, Warning, Verbose, Debug, Information, Progress, each isolated, collected into `PipelineResult` or streamed incrementally via `PipelineHandle::next_event` / `PipelineEvent`
+- **Pipeline builder** -- compose multi-command pipelines with named parameters (`Command::with_param`), positional arguments, and switches
 - **Pipeline input** -- stream objects into a running pipeline (`Pipeline::with_input`, `PipelineHandle::write_input`)
-- **Persistent runspace pool** -- keeps the remote PowerShell host process alive across many pipelines (`wsmprovhost.exe` over WinRM, `pwsh` over SSH)
+- **Persistent runspace pool** -- keeps the remote PowerShell host process alive across many pipelines (`wsmprovhost.exe` over WinRM, `pwsh` over SSH), configurable via `RunspacePoolBuilder` (`ReceiveLimits` enforced from the handshake)
 - **Disconnect / reconnect** -- over WinRM, `RunspacePool::disconnect` leaves the runspace alive on the server and `DisconnectedPool::reconnect` resumes it
-- **Cancellation** -- `CancellationToken`-based abort for long-running scripts
+- **Cancellation** -- `CancellationToken`-based abort for long-running scripts and event streams
 - **Session-key cryptography** -- RSA key exchange + AES-256-CBC for `SecureString` encrypt/decrypt
-- **Host call dispatch** -- pluggable `PsHost` trait for interactive prompts (`Read-Host`, `Write-Host`, etc.). Not reachable against a real server yet: the pool still declares a null host, so PowerShell makes no host call ([#52](https://github.com/muchiny/psrp-rs/issues/52))
+- **Host call dispatch** -- pluggable `PsHost` trait advertising MS-PSRP §2.2.3.14 `HostInfo` / `HostDefaultData` for real `Write-Host`, `Read-Host`, prompt, and credential callbacks ([#52](https://github.com/muchiny/psrp-rs/issues/52))
 - **Command metadata** -- `Get-Command` introspection via `get_command_metadata`
 - **Bounded input** -- what the server sends is capped (`ReceiveLimits`: message size, memory per pipeline; CLIXML nesting and reference expansion), so a hostile or broken host gets an error, not the client's memory
-- **Shared pool** -- `SharedRunspacePool` for multi-task access behind `Arc<Mutex<_>>`
-- **Blocking wrapper** -- synchronous API for CLI tools and scripts
-- **SSH transport** -- feature-gated (`--features ssh`) alternative to WinRM via `russh`
-- **Pure Rust crate** -- `#![forbid(unsafe_code)]`, no C code of its own; the only C in the dependency tree is `ring` (crypto for rustls and `russh`), which needs a C compiler but no system library
+- **Concurrent pipelines (`max_runspaces > 1`)** -- `ConcurrentRunspacePool` runs up to `max_runspaces` pipelines simultaneously on one WinRM or SSH session (`ConcurrentRunspacePool::scope` for stack-local `WinrmClient`, `ConcurrentRunspacePool::new` for `'static` / SSH pools) with per-pipeline streaming, cancellation, and non-blocking host callbacks
+- **Shared pool** -- `SharedRunspacePool` for serialized multi-task access behind `Arc<Mutex<_>>`
+- **Blocking wrapper** -- one-shot helpers and reusable `BlockingRunspacePool` for synchronous CLI tools and scripts
+- **SSH transport** -- feature-gated (`--features ssh`) alternative to WinRM via `russh` (password, private key, and SSH agent authentication)
+- **Pure Rust default build** -- `#![forbid(unsafe_code)]`, no C code of its own; default, `ssh`, and `serde` builds carry only transitive `ring` (needs a C compiler, no system library). Opt-in `kerberos` (`cross-krb5` / system `libkrb5`) and `credssp` (`openssl` / system `libssl`) forward directly to `winrm-rs`
 
 ## Installation
 
@@ -60,15 +59,23 @@ cargo add psrp-rs
 # For SSH transport:
 cargo add psrp-rs --features ssh
 
-# For serde support on PsValue/PsObject:
+# For serde support on PsValue/PsObject/ClixmlGraph:
 cargo add psrp-rs --features serde
+
+# For Kerberos authentication over WinRM (requires system libkrb5 headers at build time + kinit):
+cargo add psrp-rs --features kerberos
+
+# For CredSSP double-hop delegation over WinRM (requires system OpenSSL headers + verified HTTPS):
+cargo add psrp-rs --features credssp
 ```
 
 `psrp-rs` re-exports the `winrm-rs` types it takes (`WinrmClient`,
-`WinrmConfig`, `WinrmClientBuilder`, ...), so the common settings need no
-direct dependency on `winrm-rs`. A crate that imports `winrm_rs` itself
-(for `TlsProvider`, `ProxySessionAuth`, or the `kerberos` feature) must
-use the same major: `winrm-rs = "3"` for `psrp-rs` 5, `"2"` for `psrp-rs` 4.
+`WinrmConfig`, `WinrmClientBuilder`, `AuthMethod`, ...), so the common
+settings — including Kerberos (`--features kerberos`) and CredSSP
+(`--features credssp`) — need no direct dependency on `winrm-rs`. A crate
+that imports `winrm_rs` itself (for `TlsProvider` or `ProxySessionAuth`)
+must use the same major: `winrm-rs = "3"` for `psrp-rs` 5, `"2"` for
+`psrp-rs` 4.
 
 ### Upgrading to 5.0
 
@@ -115,9 +122,7 @@ in the `winrm-rs` 2.0.0 changelog (*Upgrading from 1.x*).
 ### Run a script and collect output
 
 ```rust
-use psrp_rs::{
-    AuthMethod, RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials, WinrmPsrpTransport,
-};
+use psrp_rs::{AuthMethod, RunspacePool, WinrmClient, WinrmConfig, WinrmCredentials};
 
 let client = WinrmClient::new(
     WinrmConfig {
@@ -127,19 +132,37 @@ let client = WinrmClient::new(
     WinrmCredentials::new("administrator", "Passw0rd!", "MYDOMAIN"),
 )?;
 
-let (rpid, creation) = RunspacePool::<WinrmPsrpTransport>::build_creation_fragments(1, 1)?;
-let transport = WinrmPsrpTransport::open(&client, "win-server", &creation).await?;
-let mut pool = RunspacePool::open_from_transport(transport, rpid, 1, 1).await?;
+let mut pool = RunspacePool::open_winrm(&client, "win-server").await?;
 
 let objects = pool
     .run_script("Get-Process | Select-Object -First 5 Name, Id")
     .await?;
 
 for obj in objects {
-    println!("{obj:?}");
+    println!("{obj}");
 }
 
 pool.close().await?;
+```
+
+To configure runspace bounds, a custom `PsHost`, or `ReceiveLimits` **before**
+the opening handshake starts, use `RunspacePoolBuilder`:
+
+```rust
+use psrp_rs::{BufferedHost, ReceiveLimits, RunspacePoolBuilder};
+
+let host = BufferedHost::new();
+let mut pool = RunspacePoolBuilder::new()
+    .min_runspaces(1)
+    .max_runspaces(4)
+    .host(Box::new(host.clone()))
+    .receive_limits(
+        ReceiveLimits::default()
+            .with_max_message_size(16 << 20)
+            .with_max_pipeline_size(256 << 20),
+    )
+    .open_winrm(&client, "win-server")
+    .await?;
 ```
 
 ### Pipeline builder with parameters
@@ -148,25 +171,43 @@ pool.close().await?;
 use psrp_rs::{Command, Pipeline, PsValue};
 
 let result = Pipeline::empty()
-    .add_command(
-        Command::new("Get-Service")
-            .with_parameter("Name", PsValue::String("WinRM".into()))
-    )
-    .add_command(
-        Command::new("Select-Object")
-            .with_parameter("Property", PsValue::String("Status,Name,DisplayName".into()))
-    )
+    .add_command(Command::new("Get-Service").with_param("Name", "WinRM"))
+    .add_command(Command::new("Select-Object").with_param(
+        "Property",
+        vec![PsValue::from("Status"), PsValue::from("Name"), PsValue::from("DisplayName")],
+    ))
     .run_all_streams(&mut pool)
     .await?;
 
 for obj in &result.output {
-    println!("{obj:?}");
+    println!("{obj}");
 }
 for err in result.typed_errors() {
     eprintln!("ERROR: {:?}", err.exception);
 }
 for warn in result.typed_warnings() {
     eprintln!("WARN: {}", warn.message);
+}
+```
+
+### Stream events in real time
+
+```rust
+use psrp_rs::{Pipeline, PipelineEvent};
+use tokio_util::sync::CancellationToken;
+
+let cancel = CancellationToken::new();
+let mut handle = Pipeline::new("1..5 | ForEach-Object { $_; Start-Sleep -Milliseconds 200 }")
+    .start(&mut pool)
+    .await?;
+
+while let Some(event) = handle.next_event_with_cancel(&cancel).await? {
+    match event {
+        PipelineEvent::Output(v) => println!("[out] {v}"),
+        PipelineEvent::Verbose(v) => println!("[verbose] {v}"),
+        PipelineEvent::State(s) => println!("[state] {s:?}"),
+        _ => {}
+    }
 }
 ```
 
@@ -211,29 +252,35 @@ match pool.run_script_with_cancel("Start-Sleep -Seconds 300", cancel).await {
 ### Blocking API
 
 ```rust
-use psrp_rs::{WinrmClient, WinrmConfig, WinrmCredentials, blocking};
+use psrp_rs::{BlockingRunspacePool, WinrmClient, WinrmConfig, WinrmCredentials, blocking};
 
 let client = WinrmClient::new(
     WinrmConfig::https(),
     WinrmCredentials::new("admin", "password", ""),
 )?;
 
+// One-shot helper:
 let objects = blocking::run_script(&client, "win-server", "hostname")?;
 println!("{objects:?}");
+
+// Or keep a pool alive across multiple scripts:
+let mut pool = BlockingRunspacePool::open_winrm(&client, "win-server")?;
+let a = pool.run_script("hostname")?;
+let b = pool.run_script("Get-Date")?;
+pool.close()?;
 ```
 
 ### SSH transport
 
 ```rust
 // Requires: cargo add psrp-rs --features ssh
-use psrp_rs::{RunspacePool, SshConfig, SshAuth, SshPsrpTransport};
+use psrp_rs::{RunspacePool, SshAuth, SshConfig};
 
 // Host-key validation defaults to ~/.ssh/known_hosts (fail-closed).
-let config = SshConfig::new("win-server", "admin", SshAuth::Password("Passw0rd!".into()))
-    .with_port(22);
-let transport = SshPsrpTransport::connect(config).await?;
-
-let mut pool = RunspacePool::open_with_transport(transport).await?;
+// Use SshAuth::Agent (SSH_AUTH_SOCK / Windows OpenSSH agent / Pageant),
+// SshAuth::PrivateKey, or SshAuth::Password.
+let config = SshConfig::new("win-server", "admin", SshAuth::Agent).with_port(22);
+let mut pool = RunspacePool::open_ssh(config).await?;
 let result = pool.run_script("$PSVersionTable").await?;
 pool.close().await?;
 ```
@@ -256,7 +303,62 @@ The transport speaks PowerShell's out-of-process protocol over the SSH
 See the [`psrp_rs::ssh` documentation](https://docs.rs/psrp-rs/latest/psrp_rs/ssh/index.html)
 for the protocol and the host-key policies.
 
-### Shared pool for concurrent tasks
+### Concurrent pipelines (`max_runspaces > 1`)
+
+To run multiple PowerShell pipelines in parallel on a single runspace pool,
+open the pool with `max_runspaces > 1` and wrap it in
+`ConcurrentRunspacePool`:
+
+```rust
+use psrp_rs::{ConcurrentRunspacePool, RunspacePoolBuilder};
+
+// Stack-local WinrmClient (`WinrmPsrpTransport<'_>`) — use `scope` (no `'static` needed):
+let pool = RunspacePoolBuilder::new()
+    .min_runspaces(1)
+    .max_runspaces(4)
+    .open_winrm(&client, "win-server")
+    .await?;
+
+let (procs, svcs, host) = ConcurrentRunspacePool::scope(pool, |concurrent| async move {
+    tokio::try_join!(
+        concurrent.run_script("Get-Process | Select-Object -First 5 Name"),
+        concurrent.run_script("Get-Service | Select-Object -First 5 Name"),
+        concurrent.run_script("hostname"),
+    )
+})
+.await??;
+// `scope` closes the runspace pool and server-side shell automatically on exit.
+```
+
+For `'static` transports such as `SshPsrpTransport` (or a `'static`
+`WinrmClient`), `ConcurrentRunspacePool::new` spawns the driver on the Tokio
+runtime and returns a `Clone + Send + Sync + 'static` handle that can move into
+`tokio::spawn` tasks:
+
+```rust
+use psrp_rs::{ConcurrentRunspacePool, RunspacePoolBuilder, SshAuth, SshConfig};
+
+let pool = RunspacePoolBuilder::new()
+    .min_runspaces(1)
+    .max_runspaces(4)
+    .open_ssh(SshConfig::new("win-server", "admin", SshAuth::Agent))
+    .await?;
+
+let concurrent = ConcurrentRunspacePool::new(pool)?;
+let p1 = concurrent.clone();
+let p2 = concurrent.clone();
+let t1 = tokio::spawn(async move { p1.run_script("Get-Date").await });
+let t2 = tokio::spawn(async move { p2.run_script("hostname").await });
+let (date, host) = (t1.await??, t2.await??);
+
+concurrent.close().await?;
+```
+
+Each pipeline acquires one runspace slot (bounded by `max_runspaces`), owns an
+independent `ConcurrentPipelineHandle` (`next_event*`, `write_input`,
+`collect*`), and cancels independently without disturbing sibling pipelines.
+
+### Shared pool (serialized multi-task access)
 
 ```rust
 use psrp_rs::SharedRunspacePool;
@@ -281,6 +383,30 @@ connection. A pool over WinRM borrows its `WinrmClient`
 in a `static` (a `OnceLock`, or `Box::leak`); otherwise join the handles in
 one task, as above. Either way the pipelines run one after the other:
 the wrapper is a mutex around the pool, not concurrent execution.
+
+### Preserving shared `<Ref>` identity and cycles (`ClixmlGraph`)
+
+The default `parse_clixml` / `to_clixml` API produces simple owned `PsValue`
+trees (resolving `<Ref>` by copying and breaking cycles to `Null`). When you
+need to preserve shared object identity or round-trip cyclic graphs with
+`<Ref RefId="…"/>` edges, use the opt-in `ClixmlGraph` arena API:
+
+```rust
+use psrp_rs::{ClixmlGraph, GraphObject, GraphValue, parse_clixml_graph, to_clixml_graph};
+
+let mut graph = ClixmlGraph::new();
+let shared = graph.add_object(GraphObject::new().with("Name", "item"));
+let root = graph.add_object(GraphObject::new().with("A", shared).with("B", shared));
+graph.add_root(root);
+
+let xml = to_clixml_graph(&graph); // emits `<Ref N="B" RefId="1"/>`
+let decoded = parse_clixml_graph(&xml)?;
+assert!(decoded.has_shared_refs());
+assert!(!decoded.has_cycles());
+
+// Materialize acyclic graphs back into plain `PsValue` trees when needed:
+let values = decoded.to_ps_values()?;
+```
 
 ## Configuration
 
@@ -320,7 +446,8 @@ Pool-level parameters:
 | `min_runspaces` | `1` | Minimum number of runspaces the server should maintain |
 | `max_runspaces` | `1` | Maximum concurrent runspaces (controls server-side parallelism) |
 
-Set via `RunspacePool::open_with_options(transport, min, max)` or
+Set via `RunspacePoolBuilder::new().min_runspaces(min).max_runspaces(max)`,
+`RunspacePool::open_with_options(transport, min, max)`, or
 `build_creation_fragments(min, max)` + `open_from_transport(...)`.
 
 What a pool accepts from the server is bounded by
@@ -346,14 +473,11 @@ Passing a limit ends the read with `PsrpError::Fragment` or
 
 ## Roadmap
 
-Everything under [Features](#features) is released; [CHANGELOG.md](CHANGELOG.md)
-has the detail per version. Pipeline input streaming and pool
-disconnect/reconnect, once listed here as planned, have shipped. Still open:
-
-| Item | Status |
-|---|---|
-| Host calls against a real server: the pool declares a null host, so PowerShell never calls the `PsHost` ([#52](https://github.com/muchiny/psrp-rs/issues/52)) | Planned |
-| CLIXML `<Ref>` round-tripping: the decoder resolves a `<Ref>` to a copy and the encoder writes every object in full, so shared identity is lost | Planned |
+Everything under [Features](#features) is released;
+[CHANGELOG.md](CHANGELOG.md) has the detail per version.
+Pipeline input streaming, pool disconnect/reconnect, concurrent pipelines
+(`max_runspaces > 1`), and opt-in `<Ref>`-preserving `ClixmlGraph`
+round-tripping — all once listed here as planned — have shipped.
 
 ## Comparison
 
@@ -362,15 +486,15 @@ disconnect/reconnect, once listed here as planned, have shipped. Still open:
 | Language | Rust | Python | C# |
 | Async | native async/await | no | `Task`-based |
 | Typed output | `PsValue` / `PsObject` | dict-based | `PSObject` |
-| All 7 streams | yes | yes | yes |
+| All 7 streams | yes (collected & streaming) | yes | yes |
 | Pipeline builder | yes | yes | yes |
-| Host callbacks | `PsHost` trait (not called by a real server yet, [#52](https://github.com/muchiny/psrp-rs/issues/52)) | `PSHost` class | `PSHost` |
+| Host callbacks | `PsHost` trait + MS-PSRP `HostInfo` | `PSHost` class | `PSHost` |
 | Session-key crypto | RSA + AES (pure Rust) | yes | built-in |
 | SSH transport | `russh` (feature-gated) | no (WSMan only) | built-in |
-| Auth methods | NTLMv2, Basic, Certificate (via winrm-rs); Kerberos with `winrm-rs`'s `kerberos` feature | NTLM, Basic, Kerberos, CredSSP | all |
+| Auth methods | NTLMv2, Basic, Certificate; opt-in Kerberos (`--features kerberos`) and CredSSP (`--features credssp`) via `winrm-rs` | NTLM, Basic, Kerberos, CredSSP | all |
 | TLS backend | rustls (`ring`, private to the client unless the application installed a provider) | OpenSSL | SChannel / OpenSSL |
 | Binary size | single static binary | interpreter | runtime |
-| C dependencies | `ring` only (transitive, no system library) | OpenSSL | CLR |
+| C dependencies | `ring` only in default / `ssh` / `serde` (no system library); system `libkrb5` with `kerberos`, system OpenSSL with `credssp` | OpenSSL | CLR |
 
 ## Contributing
 
@@ -469,9 +593,11 @@ itself; it is now an iterative `O(n*m)` matcher.
 
 | Feature | Default | Description |
 |---|---|---|
-| *(default)* | -- | WinRM transport with NTLMv2/Basic/Certificate auth (via winrm-rs). For Kerberos, also depend on `winrm-rs = { version = "3", features = ["kerberos"] }` |
+| *(default)* | -- | WinRM transport with NTLMv2/Basic/Certificate auth (via `winrm-rs`); pure Rust + transitive `ring` only |
 | `ssh` | no | SSH transport via `russh`, speaking PowerShell's out-of-process protocol (`pwsh -sshs`, PowerShell 7+) |
-| `serde` | no | `Serialize`/`Deserialize` derives on `PsValue` / `PsObject` |
+| `serde` | no | `Serialize`/`Deserialize` derives on `PsValue` / `PsObject` and `ClixmlGraph` / `GraphObject` / `GraphValue` / `NodeId` |
+| `kerberos` | no | Forwards `winrm-rs/kerberos` (`cross-krb5`, requires system Kerberos/GSS-API headers at build time and a valid `kinit` ticket) |
+| `credssp` | no | Forwards `winrm-rs/credssp` (experimental double-hop delegation; links system OpenSSL via `openssl-sys`, requires verified HTTPS, delegates cleartext password — use only toward trusted hosts) |
 
 ## License
 
