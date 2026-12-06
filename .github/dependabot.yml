@@ -1,0 +1,34 @@
+version: 2
+updates:
+  # Dependabot does not update the taiki-e `tool:` versions or the
+  # dtolnay/rust-toolchain master pin: bump those by hand.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Minor and patch bumps come as one PR per directory; majors stay separate.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-minor-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      fuzz-minor-patch:
+        update-types: ["minor", "patch"]
