@@ -16,9 +16,13 @@
 //!
 //! Set `PSRP_INTEGRATION_TLS=1` to use HTTPS on port 5986, or the env var
 //! `PSRP_INTEGRATION_PORT` to override the port. `PSRP_INTEGRATION_HOST`
-//! is a bare host name or address (no scheme, port or `user@`). The tests
-//! authenticate with NTLM; `PSRP_INTEGRATION_AUTH=basic` switches to Basic
-//! over plain HTTP, with message encryption off.
+//! is a bare host name or address (no scheme, port or `user@`). Set
+//! `PSRP_INTEGRATION_HTTPS_CERT_SHA256` to pin the HTTPS listener certificate
+//! instead of enabling `accept_invalid_certs`. The tests authenticate with
+//! NTLM by default; `PSRP_INTEGRATION_AUTH` accepts `ntlm`, `negotiate`,
+//! `basic`, `credssp` (requires TLS + pin + `--features credssp`), or
+//! `kerberos` (`--features kerberos`, with optional `PSRP_INTEGRATION_DOMAIN`,
+//! `PSRP_INTEGRATION_KRB_PRINCIPAL`, and `PSRP_INTEGRATION_KRB_PASSWORD_AUTH`).
 
 #![allow(
     clippy::unwrap_used,
@@ -43,8 +47,12 @@ struct LiveConfig {
     host: String,
     user: String,
     pass: String,
+    domain: String,
     port: u16,
     tls: bool,
+    https_cert_sha256: Option<String>,
+    krb_principal: Option<String>,
+    krb_password_auth: bool,
 }
 
 impl LiveConfig {
@@ -52,6 +60,7 @@ impl LiveConfig {
         let host = env::var("PSRP_INTEGRATION_HOST").ok()?;
         let user = env::var("PSRP_INTEGRATION_USER").unwrap_or_else(|_| "vagrant".into());
         let pass = env::var("PSRP_INTEGRATION_PASS").unwrap_or_else(|_| "vagrant".into());
+        let domain = env::var("PSRP_INTEGRATION_DOMAIN").unwrap_or_default();
         let tls = env::var("PSRP_INTEGRATION_TLS")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let default_port = if tls { 5986 } else { 5985 };
@@ -59,51 +68,94 @@ impl LiveConfig {
             .ok()
             .and_then(|p| p.parse().ok())
             .unwrap_or(default_port);
+        let https_cert_sha256 = env::var("PSRP_INTEGRATION_HTTPS_CERT_SHA256")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let krb_principal = env::var("PSRP_INTEGRATION_KRB_PRINCIPAL")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let krb_password_auth = env::var("PSRP_INTEGRATION_KRB_PASSWORD_AUTH")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Some(Self {
             host,
             user,
             pass,
+            domain,
             port,
             tls,
+            https_cert_sha256,
+            krb_principal,
+            krb_password_auth,
         })
     }
 }
 
 fn build_client(cfg: &LiveConfig) -> WinrmClient {
     // NTLM by default, over HTTP and HTTPS: it seals the messages on plain
-    // HTTP. `PSRP_INTEGRATION_AUTH=basic` opts into Basic, which winrm-rs
-    // (from 2.0) only accepts over HTTP with message encryption off
-    // (`EncryptionMode::Never`: the password and every SOAP body then cross
-    // in clear), and refuses over HTTPS with `accept_invalid_certs`.
-    let basic = match std::env::var("PSRP_INTEGRATION_AUTH").ok() {
-        None => false,
-        Some(a) if a.eq_ignore_ascii_case("ntlm") => false,
-        Some(a) if a.eq_ignore_ascii_case("basic") => true,
-        Some(other) => panic!("PSRP_INTEGRATION_AUTH={other:?}: expected `ntlm` or `basic`"),
-    };
+    // HTTP. `PSRP_INTEGRATION_AUTH` selects `ntlm`, `negotiate`, `basic`,
+    // `credssp`, or `kerberos`.
+    let auth_name = env::var("PSRP_INTEGRATION_AUTH")
+        .unwrap_or_else(|_| "ntlm".into())
+        .to_ascii_lowercase();
+    let pinned = cfg.https_cert_sha256.is_some();
     assert!(
-        !(basic && cfg.tls),
-        "PSRP_INTEGRATION_AUTH=basic with PSRP_INTEGRATION_TLS: winrm-rs refuses Basic \
-         with accept_invalid_certs (the eval box's certificate is self-signed); use NTLM"
+        !pinned || cfg.tls,
+        "PSRP_INTEGRATION_HTTPS_CERT_SHA256 requires PSRP_INTEGRATION_TLS=1"
     );
-    let (auth_method, encryption) = if basic {
-        (AuthMethod::Basic, EncryptionMode::Never)
-    } else {
-        (AuthMethod::Ntlm, EncryptionMode::Auto)
+    let (auth_method, encryption) = match auth_name.as_str() {
+        "ntlm" => (AuthMethod::Ntlm, EncryptionMode::Auto),
+        "negotiate" => (AuthMethod::Negotiate, EncryptionMode::Auto),
+        "basic" => {
+            assert!(
+                !cfg.tls || pinned,
+                "PSRP_INTEGRATION_AUTH=basic with PSRP_INTEGRATION_TLS requires \
+                 PSRP_INTEGRATION_HTTPS_CERT_SHA256: winrm-rs refuses Basic with \
+                 accept_invalid_certs"
+            );
+            let enc = if cfg.tls {
+                EncryptionMode::Auto
+            } else {
+                EncryptionMode::Never
+            };
+            (AuthMethod::Basic, enc)
+        }
+        "credssp" => {
+            assert!(
+                cfg.tls && pinned,
+                "PSRP_INTEGRATION_AUTH=credssp requires PSRP_INTEGRATION_TLS=1 and \
+                 PSRP_INTEGRATION_HTTPS_CERT_SHA256"
+            );
+            (AuthMethod::CredSsp, EncryptionMode::Auto)
+        }
+        "kerberos" => (AuthMethod::Kerberos, EncryptionMode::Auto),
+        other => panic!(
+            "PSRP_INTEGRATION_AUTH={other:?}: expected `ntlm`, `negotiate`, `basic`, `credssp`, or `kerberos`"
+        ),
     };
-    WinrmClient::new(
-        WinrmConfig {
-            auth_method,
-            encryption,
-            port: Some(cfg.port),
-            use_tls: cfg.tls,
-            accept_invalid_certs: cfg.tls, // eval box, self-signed
-            operation_timeout_secs: 20,
-            ..WinrmConfig::http()
-        },
-        WinrmCredentials::new(cfg.user.clone(), cfg.pass.clone(), ""),
-    )
-    .expect("build WinrmClient")
+    let mut builder = WinrmClient::builder(WinrmConfig {
+        auth_method,
+        encryption,
+        port: Some(cfg.port),
+        use_tls: cfg.tls,
+        accept_invalid_certs: cfg.tls && !pinned, // eval box, self-signed unless pinned
+        operation_timeout_secs: 20,
+        ..WinrmConfig::http()
+    })
+    .credentials(WinrmCredentials::new(
+        cfg.user.clone(),
+        cfg.pass.clone(),
+        cfg.domain.clone(),
+    ));
+    if let Some(pin) = &cfg.https_cert_sha256 {
+        builder = builder.pin_server_certificate_sha256(pin);
+    }
+    if let Some(principal) = &cfg.krb_principal {
+        builder = builder.kerberos_principal(principal);
+    }
+    if cfg.krb_password_auth {
+        builder = builder.kerberos_password_auth(true);
+    }
+    builder.build().expect("build WinrmClient")
 }
 
 async fn open_pool<'c>(
@@ -956,8 +1008,9 @@ async fn live_ssh_server_exit_is_an_error() {
 }
 
 /// Real `PsHost` callbacks against a live PowerShell server (#52):
-/// `Write-Host` reaches `PsHost::write_line` / `write`, and `Read-Host`
-/// reaches `PsHost::read_line` and returns the answer to the remote script.
+/// `Write-Host` reaches `PsHost::write_line` / `write`, `Read-Host` (without a
+/// prompt) reaches `PsHost::read_line`, and `Read-Host 'prompt'` reaches
+/// `PsHost::prompt`, returning both answers to the remote script.
 #[tokio::test]
 #[ignore = "requires PSRP_INTEGRATION_HOST"]
 async fn live_host_write_host_and_read_host() {
@@ -965,7 +1018,8 @@ async fn live_host_write_host_and_read_host() {
 
     struct LiveTestHost {
         written: Mutex<Vec<String>>,
-        reply: String,
+        read_line_reply: String,
+        prompt_reply: String,
     }
 
     #[async_trait::async_trait]
@@ -979,7 +1033,19 @@ async fn live_host_write_host_and_read_host() {
         }
 
         async fn read_line(&self) -> psrp_rs::Result<String> {
-            Ok(self.reply.clone())
+            Ok(self.read_line_reply.clone())
+        }
+
+        async fn prompt(
+            &self,
+            _caption: &str,
+            _message: &str,
+            fields: &[String],
+        ) -> psrp_rs::Result<Vec<PsValue>> {
+            Ok(fields
+                .iter()
+                .map(|_| PsValue::String(self.prompt_reply.clone()))
+                .collect())
         }
     }
 
@@ -989,7 +1055,8 @@ async fn live_host_write_host_and_read_host() {
     let client = build_client(&cfg);
     let host = Arc::new(LiveTestHost {
         written: Mutex::new(Vec::new()),
-        reply: "from-rust-host".to_string(),
+        read_line_reply: "from-readline".to_string(),
+        prompt_reply: "from-prompt".to_string(),
     });
     let host_info = psrp_rs::PsHost::host_info(host.as_ref());
     let (rpid, creation) =
@@ -1005,10 +1072,15 @@ async fn live_host_write_host_and_read_host() {
         .expect("open runspace pool");
 
     let out = pool
-        .run_script("Write-Host 'hello-from-server'; $v = Read-Host 'prompt'; \"got:$v\"")
+        .run_script(
+            "Write-Host 'hello-from-server'; $a = Read-Host; $b = Read-Host 'prompt'; \"got:$a|$b\"",
+        )
         .await
         .expect("run_script with host callbacks");
-    assert_eq!(out, vec![PsValue::String("got:from-rust-host".into())]);
+    assert_eq!(
+        out,
+        vec![PsValue::String("got:from-readline|from-prompt".into())]
+    );
     let joined = host.written.lock().unwrap().join("");
     assert!(
         joined.contains("hello-from-server"),

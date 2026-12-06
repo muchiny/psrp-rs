@@ -1013,6 +1013,22 @@ impl<T: PsrpTransport> RunspacePool<T> {
     }
 
     pub(crate) async fn next_message(&mut self) -> Result<PsrpMessage> {
+        self.next_message_inner(None).await
+    }
+
+    /// Receive the next PSRP message for a specific active pipeline `pid`.
+    ///
+    /// Differs from [`Self::next_message`] only on a transport-level EOF
+    /// (`recv_chunk` returning empty bytes, e.g. WinRM `CommandState/Done`
+    /// after a stop signal): the synthesized terminal `PipelineState(4)` is
+    /// stamped with `pid` so the caller's strict PID filter accepts it without
+    /// ever accepting forged `pid == Uuid::nil()` messages from the wire, and
+    /// an EOF mid-fragment fails fast instead of looping on the pool stream.
+    pub(crate) async fn next_pipeline_message(&mut self, pid: Uuid) -> Result<PsrpMessage> {
+        self.next_message_inner(Some(pid)).await
+    }
+
+    async fn next_message_inner(&mut self, expected_pid: Option<Uuid>) -> Result<PsrpMessage> {
         loop {
             // Answers parked for a key that `set_session_key` has since given,
             // or pre-encrypted responses remaining after a previously dropped send.
@@ -1051,11 +1067,19 @@ impl<T: PsrpTransport> RunspacePool<T> {
                         destination: Destination::Client,
                         message_type: MessageType::PipelineState,
                         rpid: self.machine.rpid(),
-                        pid: Uuid::nil(),
+                        pid: expected_pid.unwrap_or_else(Uuid::nil),
                         data: crate::clixml::to_clixml(&PsValue::Object(
                             PsObject::new().with("PipelineState", PsValue::I32(4)),
                         )),
                     });
+                }
+                if expected_pid.is_some() {
+                    if self.transport.pipeline_has_its_own_stream() {
+                        self.reassembler.clear();
+                    }
+                    return Err(PsrpError::fragment(
+                        "pipeline command stream ended with incomplete fragment",
+                    ));
                 }
             }
             let completed = self.reassembler.feed(&chunk)?;
@@ -3594,5 +3618,38 @@ mod tests {
             *t2.closed.lock().unwrap(),
             "open_from_transport must close shell on invalid bounds"
         );
+    }
+
+    #[tokio::test]
+    async fn next_pipeline_message_mid_fragment_eof_errors_and_clears_dedicated_reassembler() {
+        let t = MockTransport::new();
+        *t.own_stream_per_pipeline.lock().unwrap() = true;
+        let mut pool = opened_pool_with_host(&t, Arc::new(NoInteractionHost)).await;
+        let pid = Uuid::new_v4();
+
+        // Start-only fragment followed by an empty EOF chunk from a dead
+        // dedicated WinRM command stream, then a valid pool-stream message.
+        let partial = crate::fragment::Fragment {
+            object_id: 77,
+            fragment_id: 0,
+            start: true,
+            end: false,
+            blob: b"truncated".to_vec(),
+        }
+        .encode();
+        t.push_incoming(partial);
+        t.push_incoming(Vec::new());
+        t.push_incoming(wire(78, &state_message_bytes(RunspacePoolState::Opened)));
+
+        let err = pool.next_pipeline_message(pid).await.unwrap_err();
+        assert!(matches!(err, PsrpError::Fragment(_)), "{err:?}");
+        assert!(
+            pool.reassembler.is_idle(),
+            "dedicated-stream EOF must clear stale fragment state before returning to the pool stream"
+        );
+
+        let next = pool.next_message().await.unwrap();
+        assert_eq!(next.message_type, MessageType::RunspacePoolState);
+        let _ = pool.close().await;
     }
 }

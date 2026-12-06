@@ -72,12 +72,15 @@
 //!   [`PsObject`], [`ClixmlGraph`], [`GraphObject`], [`GraphValue`], and
 //!   [`NodeId`].
 //! - **`kerberos`** -- Opt-in Kerberos authentication over WinRM, forwarded
-//!   to `winrm-rs/kerberos` (`cross-krb5`, requires system Kerberos/GSS-API
-//!   development headers at build time and a valid ticket via `kinit`).
+//!   to `winrm-rs/kerberos` (`cross-krb5` and, on Unix, `libgssapi`; requires
+//!   system Kerberos/GSS-API development headers at build time, using either a
+//!   ticket cache via `kinit` / [`WinrmClientBuilder::kerberos_principal`] or
+//!   direct Unix password auth via [`WinrmClientBuilder::kerberos_password_auth`]).
 //! - **`credssp`** -- Opt-in CredSSP double-hop delegation over WinRM,
-//!   forwarded to `winrm-rs/credssp` (links system OpenSSL via `openssl-sys`,
-//!   requires verified HTTPS, and delegates cleartext credentials — use only
-//!   toward trusted hosts).
+//!   forwarded to `winrm-rs/credssp` (uses Kerberos inside SPNEGO when combined
+//!   with `kerberos` and a local ticket is available, otherwise NTLMv2; links
+//!   system OpenSSL via `openssl-sys`, requires verified HTTPS, and delegates
+//!   cleartext credentials — use only toward trusted hosts).
 //!
 //! Default, `ssh`, and `serde` builds have no system C library dependencies
 //! (only transitive `ring`).

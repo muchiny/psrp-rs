@@ -207,7 +207,7 @@ impl<T: PsrpTransport> RunspacePool<T> {
         let mut budget = DecodeBudget::new(self.receive_limits().max_pipeline_size());
         let mut out = Vec::new();
         loop {
-            let msg = match self.next_message().await {
+            let msg = match self.next_pipeline_message(pid).await {
                 Ok(msg) => msg,
                 Err(e) => {
                     stop_abandoned_pipeline(self, false).await;

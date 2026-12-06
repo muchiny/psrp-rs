@@ -35,7 +35,7 @@ use quick_xml::events::{BytesStart, Event};
 use uuid::Uuid;
 
 use super::decode::{
-    DEFAULT_MAX_DECODED_SIZE, MAX_NESTING_DEPTH, entry_size, eof_error, name_attr,
+    DEFAULT_MAX_DECODED_SIZE, MAX_NESTING_DEPTH, TextBudget, entry_size, eof_error, name_attr,
     nesting_depth_error, node_size as ps_node_size, parse_scalar_element, parse_type_names_bounded,
     read_text_bounded, read_xml_event, ref_id_attr, skip_to_end, type_names_budget,
     type_names_size, weight_of_len,
@@ -914,8 +914,11 @@ impl GraphDecoderState {
         Ok(())
     }
 
-    fn remaining_decoded(&self) -> u64 {
-        self.decoded_limit.saturating_sub(self.decoded)
+    fn text_budget(&self) -> TextBudget {
+        TextBudget {
+            remaining: self.decoded_limit.saturating_sub(self.decoded),
+            limit: self.decoded_limit,
+        }
     }
 }
 
@@ -1168,7 +1171,7 @@ fn parse_graph_scalar_element(
     e: &BytesStart,
     state: &mut GraphDecoderState,
 ) -> Result<Option<GraphValue>> {
-    let Some(ps) = parse_scalar_element(reader, e, state.remaining_decoded())? else {
+    let Some(ps) = parse_scalar_element(reader, e, state.text_budget())? else {
         return Ok(None);
     };
     let gv = scalar_ps_to_graph(ps);
@@ -1212,7 +1215,7 @@ fn parse_graph_obj_to_string(
     obj: &mut GraphObject,
     state: &mut GraphDecoderState,
 ) -> Result<()> {
-    let text = read_text_bounded(reader, "ToString", state.remaining_decoded())?;
+    let text = read_text_bounded(reader, "ToString", state.text_budget())?;
     state.charge_size(weight_of_len(text.len()))?;
     obj.to_string = Some(text);
     Ok(())

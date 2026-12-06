@@ -1008,7 +1008,7 @@ version = "0.52.6"
 criteria = "safe-to-deploy"
 
 [[exemptions.winrm-rs]]
-version = "3.0.0"
+version = "3.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.wnaf]]
