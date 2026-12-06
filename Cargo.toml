@@ -1,6 +1,6 @@
 [package]
 name = "psrp-rs"
-version = "5.1.0"
+version = "5.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -46,10 +46,14 @@ features = ["ssh", "serde"]
 # (2.x). What psrp-rs users meet in 3.0: `WinrmError` says what failed by
 # its variant (`AuthFailed` is gone), the error enums, `AuthMethod` and
 # `EncryptionMode` are `#[non_exhaustive]`, and a server's SOAP answers are
-# read with an XML parser. winrm-rs ships security fixes for its latest
-# minor only, so the floor follows it; 3.0 needs Rust 1.100, hence
-# `rust-version` above.
-winrm-rs = "3.0.0"
+# read with an XML parser. 3.1.0 adds `AuthMethod::Negotiate`, stabilized
+# `CredSSP` (with Kerberos-inside-CredSSP), per-client Kerberos
+# (`kerberos_principal` / `kerberos_password_auth`), redacted `Debug` on
+# `WinrmClient`/`WinrmClientBuilder`/`Shell`, `PartialEq`/`Eq` on `AuthMethod`
+# and `Eq` on `EncryptionMode`, and SOAP/NTLM/CredSSP/Shell hardening.
+# winrm-rs ships security fixes for its latest minor only, so the floor
+# follows it; 3.0+ needs Rust 1.100, hence `rust-version` above.
+winrm-rs = "3.1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 thiserror = "2"
@@ -94,7 +98,8 @@ default = []
 ssh = ["dep:russh", "dep:hmac", "dep:sha1_hmac", "dep:secrecy"]
 serde = ["dep:serde", "uuid/serde", "indexmap/serde"]
 # Opt-in Kerberos authentication forwarded to `winrm-rs/kerberos`
-# (pulls `cross-krb5` and requires system Kerberos/GSS-API headers at build time).
+# (pulls `cross-krb5` and, on Unix, `libgssapi`; requires system
+# Kerberos/GSS-API headers at build time).
 kerberos = ["winrm-rs/kerberos"]
 # Opt-in CredSSP double-hop delegation forwarded to `winrm-rs/credssp`
 # (pulls `openssl` and requires system OpenSSL headers at build time).

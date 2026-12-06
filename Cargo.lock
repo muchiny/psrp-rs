@@ -1694,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "psrp-rs"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "aes",
  "async-trait",
@@ -2027,7 +2027,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2795,7 +2795,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2992,15 +2992,16 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "winrm-rs"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c9e331bf21a17cc262b955b15532f05342a747fbc21d59d3a1ff3d7e92b3f08"
+checksum = "705c519d7ba4319777de56d5294309f6601623bb501fd231829745d258c9ac38"
 dependencies = [
  "base64",
  "cross-krb5",
  "http",
  "hyper-util",
  "idna",
+ "libgssapi",
  "md-5",
  "md4",
  "openssl",

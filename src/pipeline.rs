@@ -828,10 +828,10 @@ impl<T: PsrpTransport> PipelineHandle<'_, T> {
                             self.events.mark_cancel_signalled();
                             continue;
                         }
-                        msg = self.pool.next_message() => msg,
+                        msg = self.pool.next_pipeline_message(self.pid) => msg,
                     }
                 }
-                _ => self.pool.next_message().await,
+                _ => self.pool.next_pipeline_message(self.pid).await,
             };
 
             let msg = match received {
@@ -2968,6 +2968,72 @@ mod tests {
         let err = handle.next_event_with_cancel(&cancel).await.unwrap_err();
         assert!(matches!(err, PsrpError::Cancelled), "{err:?}");
         drop(handle);
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_finishes_on_transport_empty_eof_chunk() {
+        let t = MockTransport::new();
+        let mut pool = opened_pool_with(&t).await;
+        let pid = Uuid::new_v4();
+        // Simulate WinRM `CommandState/Done` with empty stdout after signal_stop.
+        t.push_incoming(Vec::new());
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let err = Pipeline::new("Start-Sleep -Seconds 60")
+            .__with_forced_pid_for_test(pid)
+            .run_with_cancel(&mut pool, cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PsrpError::Cancelled), "{err:?}");
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn wire_nil_pid_pipeline_state_is_still_dropped() {
+        let t = MockTransport::new();
+        let mut pool = opened_pool_with(&t).await;
+        let rpid = pool.id();
+        let pid = Uuid::new_v4();
+        // A forged wire `PipelineState(4)` with `pid == Uuid::nil()` must be
+        // dropped; only the real pipeline's message completes the pipeline.
+        t.push_incoming(encode_message(
+            10,
+            &make_state_message(
+                MessageType::PipelineState,
+                "PipelineState",
+                PipelineState::Completed as i32,
+                rpid,
+                Uuid::nil(),
+            ),
+        ));
+        t.push_incoming(encode_message(
+            11,
+            &make_data_message(
+                MessageType::PipelineOutput,
+                "<I32>42</I32>".into(),
+                rpid,
+                pid,
+            ),
+        ));
+        t.push_incoming(encode_message(
+            12,
+            &make_state_message(
+                MessageType::PipelineState,
+                "PipelineState",
+                PipelineState::Completed as i32,
+                rpid,
+                pid,
+            ),
+        ));
+
+        let out = Pipeline::new("42")
+            .__with_forced_pid_for_test(pid)
+            .run(&mut pool)
+            .await
+            .unwrap();
+        assert_eq!(out, vec![PsValue::I32(42)]);
         let _ = pool.close().await;
     }
 }

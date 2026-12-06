@@ -62,7 +62,7 @@ cargo add psrp-rs --features ssh
 # For serde support on PsValue/PsObject/ClixmlGraph:
 cargo add psrp-rs --features serde
 
-# For Kerberos authentication over WinRM (requires system libkrb5 headers at build time + kinit):
+# For Kerberos authentication over WinRM (requires system libkrb5 headers at build time):
 cargo add psrp-rs --features kerberos
 
 # For CredSSP double-hop delegation over WinRM (requires system OpenSSL headers + verified HTTPS):
@@ -491,7 +491,7 @@ round-tripping — all once listed here as planned — have shipped.
 | Host callbacks | `PsHost` trait + MS-PSRP `HostInfo` | `PSHost` class | `PSHost` |
 | Session-key crypto | RSA + AES (pure Rust) | yes | built-in |
 | SSH transport | `russh` (feature-gated) | no (WSMan only) | built-in |
-| Auth methods | NTLMv2, Basic, Certificate; opt-in Kerberos (`--features kerberos`) and CredSSP (`--features credssp`) via `winrm-rs` | NTLM, Basic, Kerberos, CredSSP | all |
+| Auth methods | NTLMv2, Negotiate, Basic, Certificate; opt-in Kerberos (`--features kerberos`) and CredSSP (`--features credssp`) via `winrm-rs` | NTLM, Basic, Kerberos, CredSSP | all |
 | TLS backend | rustls (`ring`, private to the client unless the application installed a provider) | OpenSSL | SChannel / OpenSSL |
 | Binary size | single static binary | interpreter | runtime |
 | C dependencies | `ring` only in default / `ssh` / `serde` (no system library); system `libkrb5` with `kerberos`, system OpenSSL with `credssp` | OpenSSL | CLR |
@@ -521,9 +521,13 @@ following environment variables and use `--ignored`:
 | `PSRP_INTEGRATION_HOST` | yes | -- | Bare hostname or IP of the target Windows box (no scheme, port or `user@`) |
 | `PSRP_INTEGRATION_USER` | no | `vagrant` | Username |
 | `PSRP_INTEGRATION_PASS` | no | `vagrant` | Password |
-| `PSRP_INTEGRATION_TLS` | no | off | `1` or `true` for HTTPS on 5986 (self-signed certificate accepted) |
+| `PSRP_INTEGRATION_DOMAIN` | no | *(empty)* | Domain / realm for NTLM, CredSSP, or Kerberos |
+| `PSRP_INTEGRATION_TLS` | no | off | `1` or `true` for HTTPS on 5986 (self-signed accepted unless pinned below) |
+| `PSRP_INTEGRATION_HTTPS_CERT_SHA256` | for pinned HTTPS / CredSSP | -- | SHA-256 fingerprint (`AA:BB:...`) to pin the HTTPS listener certificate instead of `accept_invalid_certs` |
 | `PSRP_INTEGRATION_PORT` | no | 5985, or 5986 with TLS | Port override |
-| `PSRP_INTEGRATION_AUTH` | no | NTLM | `basic` for Basic over plain HTTP, message encryption off |
+| `PSRP_INTEGRATION_AUTH` | no | `ntlm` | `ntlm`, `negotiate`, `basic` (plain HTTP, or TLS + pin), `credssp` (requires TLS + pin + `--features credssp`), or `kerberos` (`--features kerberos`) |
+| `PSRP_INTEGRATION_KRB_PRINCIPAL` | no | -- | Explicit Kerberos client principal (`user@REALM`) passed to `WinrmClientBuilder::kerberos_principal` |
+| `PSRP_INTEGRATION_KRB_PASSWORD_AUTH` | no | off | `1` or `true` to enable RFC 5588 direct password auth (`WinrmClientBuilder::kerberos_password_auth`, Unix + `--features kerberos`) |
 | `PSRP_INTEGRATION_SSH_HOST` | for the SSH tests | -- | Host with the `powershell` SSH subsystem; the SSH tests (built with `--features ssh`) do nothing without it |
 | `PSRP_INTEGRATION_SSH_PORT` | no | `22` | SSH port |
 | `PSRP_INTEGRATION_SSH_USER` | no | `vagrant` | SSH username |
@@ -593,11 +597,11 @@ itself; it is now an iterative `O(n*m)` matcher.
 
 | Feature | Default | Description |
 |---|---|---|
-| *(default)* | -- | WinRM transport with NTLMv2/Basic/Certificate auth (via `winrm-rs`); pure Rust + transitive `ring` only |
+| *(default)* | -- | WinRM transport with NTLMv2/Negotiate/Basic/Certificate auth (via `winrm-rs`); pure Rust + transitive `ring` only |
 | `ssh` | no | SSH transport via `russh`, speaking PowerShell's out-of-process protocol (`pwsh -sshs`, PowerShell 7+) |
 | `serde` | no | `Serialize`/`Deserialize` derives on `PsValue` / `PsObject` and `ClixmlGraph` / `GraphObject` / `GraphValue` / `NodeId` |
-| `kerberos` | no | Forwards `winrm-rs/kerberos` (`cross-krb5`, requires system Kerberos/GSS-API headers at build time and a valid `kinit` ticket) |
-| `credssp` | no | Forwards `winrm-rs/credssp` (experimental double-hop delegation; links system OpenSSL via `openssl-sys`, requires verified HTTPS, delegates cleartext password — use only toward trusted hosts) |
+| `kerberos` | no | Forwards `winrm-rs/kerberos` (`cross-krb5` + Unix `libgssapi`; requires system Kerberos/GSS-API headers at build time; ticket cache, `kerberos_principal`, or Unix `kerberos_password_auth`) |
+| `credssp` | no | Forwards `winrm-rs/credssp` (double-hop delegation, using Kerberos inside SPNEGO when combined with `kerberos` and a ticket is available, else NTLMv2; links system OpenSSL via `openssl-sys`, requires verified HTTPS, delegates cleartext password — use only toward trusted hosts) |
 
 ## License
 

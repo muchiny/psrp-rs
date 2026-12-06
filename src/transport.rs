@@ -3169,8 +3169,7 @@ mod classify_tests {
             },
             WinrmCredentials::new("user", "pass", ""),
         )
-        .err()
-        .expect("CredSSP over plain HTTP must fail");
+        .expect_err("CredSSP over plain HTTP must fail");
         assert!(matches!(http_err, WinrmError::Config(_)), "{http_err:?}");
 
         let insecure_err = WinrmClient::new(
@@ -3181,8 +3180,7 @@ mod classify_tests {
             },
             WinrmCredentials::new("user", "pass", ""),
         )
-        .err()
-        .expect("CredSSP with accept_invalid_certs must fail");
+        .expect_err("CredSSP with accept_invalid_certs must fail");
         assert!(
             matches!(insecure_err, WinrmError::Config(_)),
             "{insecure_err:?}"
@@ -3235,5 +3233,76 @@ mod classify_tests {
             matches!(&err, PsrpError::Winrm(WinrmError::Config(msg)) if msg.contains("credssp")),
             "expected missing credssp feature error, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn negotiate_auth_routes_through_winrm_transport() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let client = WinrmClient::new(
+            WinrmConfig {
+                port: Some(port),
+                auth_method: AuthMethod::Negotiate,
+                encryption: EncryptionMode::Never,
+                max_retries: 0,
+                ..WinrmConfig::http()
+            },
+            WinrmCredentials::new("user", "pass", ""),
+        )
+        .unwrap();
+
+        let err = super::WinrmPsrpTransport::open(&client, "127.0.0.1", b"AAAA")
+            .await
+            .unwrap_err();
+        assert!(
+            !matches!(&err, PsrpError::Winrm(WinrmError::Config(_))),
+            "expected Negotiate to enter transport path (NTLMv2 fallback on loopback), got {err:?}"
+        );
+    }
+
+    #[cfg(not(feature = "kerberos"))]
+    #[test]
+    fn kerberos_builder_options_require_kerberos_feature() {
+        let principal_err = WinrmClient::builder(WinrmConfig {
+            auth_method: AuthMethod::Negotiate,
+            ..WinrmConfig::https()
+        })
+        .credentials(WinrmCredentials::new("user", "pass", ""))
+        .kerberos_principal("user@LAB.LOCAL")
+        .build()
+        .expect_err("kerberos_principal without feature must fail");
+        assert!(
+            matches!(&principal_err, WinrmError::Config(msg) if msg.contains("kerberos")),
+            "expected missing kerberos feature error, got {principal_err:?}"
+        );
+
+        let pwd_err = WinrmClient::builder(WinrmConfig {
+            auth_method: AuthMethod::Negotiate,
+            ..WinrmConfig::https()
+        })
+        .credentials(WinrmCredentials::new("user", "pass", ""))
+        .kerberos_password_auth(true)
+        .build()
+        .expect_err("kerberos_password_auth without feature must fail");
+        assert!(
+            matches!(&pwd_err, WinrmError::Config(msg) if msg.contains("kerberos")),
+            "expected missing kerberos feature error, got {pwd_err:?}"
+        );
+    }
+
+    #[cfg(feature = "kerberos")]
+    #[test]
+    fn kerberos_builder_options_accepted_with_kerberos_feature() {
+        let builder = WinrmClient::builder(WinrmConfig {
+            auth_method: AuthMethod::Negotiate,
+            ..WinrmConfig::https()
+        })
+        .credentials(WinrmCredentials::new("user", "pass", ""))
+        .kerberos_principal("user@LAB.LOCAL");
+        #[cfg(unix)]
+        let builder = builder.kerberos_password_auth(true);
+        assert!(builder.build().is_ok());
     }
 }

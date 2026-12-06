@@ -287,8 +287,11 @@ impl DecoderState {
         Ok(())
     }
 
-    fn remaining_decoded(&self) -> u64 {
-        self.decoded_limit.saturating_sub(self.decoded)
+    fn text_budget(&self) -> TextBudget {
+        TextBudget {
+            remaining: self.decoded_limit.saturating_sub(self.decoded),
+            limit: self.decoded_limit,
+        }
     }
 
     /// [`charge_size`](Self::charge_size) for a copy this state keeps for
@@ -744,12 +747,12 @@ fn apply_type_names_ref(
     apply_type_names_ref_into(&mut obj.type_names, rid.as_deref(), state)
 }
 
-fn parse_int<T>(reader: &mut Reader<&[u8]>, closing: &str, max_bytes: u64) -> Result<T>
+fn parse_int<T>(reader: &mut Reader<&[u8]>, closing: &str, budget: TextBudget) -> Result<T>
 where
     T: std::str::FromStr,
     <T as std::str::FromStr>::Err: std::fmt::Display,
 {
-    let text = read_text_bounded(reader, closing, max_bytes)?;
+    let text = read_text_bounded(reader, closing, budget)?;
     text.trim()
         .parse::<T>()
         .map_err(|err| PsrpError::clixml(format!("{closing}: {err}")))
@@ -805,7 +808,7 @@ fn parse_element(
     let result = match e.name().as_ref() {
         "Obj" => parse_obj_element(reader, e, state),
         "Ref" => parse_ref_element(reader, e, state),
-        _ => parse_scalar_element(reader, e, state.remaining_decoded()),
+        _ => parse_scalar_element(reader, e, state.text_budget()),
     };
     state.depth = state.depth.saturating_sub(1);
     charge_parsed_element(e.name().as_ref(), result?, state)
@@ -854,15 +857,15 @@ fn parse_ref_element(
 pub(super) fn parse_scalar_element(
     reader: &mut Reader<&[u8]>,
     e: &BytesStart,
-    max_bytes: u64,
+    budget: TextBudget,
 ) -> Result<Option<PsValue>> {
     match e.name().as_ref() {
         "S" => {
-            let text = read_text_bounded(reader, "S", max_bytes)?;
+            let text = read_text_bounded(reader, "S", budget)?;
             Ok(Some(PsValue::String(text)))
         }
         "I32" => {
-            let text = read_text_bounded(reader, "I32", max_bytes)?;
+            let text = read_text_bounded(reader, "I32", budget)?;
             let v = text
                 .trim()
                 .parse::<i32>()
@@ -870,7 +873,7 @@ pub(super) fn parse_scalar_element(
             Ok(Some(PsValue::I32(v)))
         }
         "I64" => {
-            let text = read_text_bounded(reader, "I64", max_bytes)?;
+            let text = read_text_bounded(reader, "I64", budget)?;
             let v = text
                 .trim()
                 .parse::<i64>()
@@ -878,7 +881,7 @@ pub(super) fn parse_scalar_element(
             Ok(Some(PsValue::I64(v)))
         }
         "B" => {
-            let text = read_text_bounded(reader, "B", max_bytes)?;
+            let text = read_text_bounded(reader, "B", budget)?;
             let v = match text.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" => true,
                 "false" | "0" => false,
@@ -887,13 +890,13 @@ pub(super) fn parse_scalar_element(
             Ok(Some(PsValue::Bool(v)))
         }
         "Db" => {
-            let text = read_text_bounded(reader, "Db", max_bytes)?;
+            let text = read_text_bounded(reader, "Db", budget)?;
             let v =
                 parse_float(text.trim()).map_err(|err| PsrpError::clixml(format!("Db: {err}")))?;
             Ok(Some(PsValue::Double(v)))
         }
         "Sg" => {
-            let text = read_text_bounded(reader, "Sg", max_bytes)?;
+            let text = read_text_bounded(reader, "Sg", budget)?;
             let v =
                 parse_float(text.trim()).map_err(|err| PsrpError::clixml(format!("Sg: {err}")))?;
             // `f64` -> `f32` has no `From`/`TryFrom`; rounding to the nearest
@@ -905,18 +908,18 @@ pub(super) fn parse_scalar_element(
             let narrowed = v as f32;
             Ok(Some(PsValue::F32(narrowed)))
         }
-        "SB" => Ok(Some(PsValue::I8(parse_int(reader, "SB", max_bytes)?))),
-        "By" => Ok(Some(PsValue::U8(parse_int(reader, "By", max_bytes)?))),
-        "I16" => Ok(Some(PsValue::I16(parse_int(reader, "I16", max_bytes)?))),
-        "U16" => Ok(Some(PsValue::U16(parse_int(reader, "U16", max_bytes)?))),
-        "U32" => Ok(Some(PsValue::U32(parse_int(reader, "U32", max_bytes)?))),
-        "U64" => Ok(Some(PsValue::U64(parse_int(reader, "U64", max_bytes)?))),
+        "SB" => Ok(Some(PsValue::I8(parse_int(reader, "SB", budget)?))),
+        "By" => Ok(Some(PsValue::U8(parse_int(reader, "By", budget)?))),
+        "I16" => Ok(Some(PsValue::I16(parse_int(reader, "I16", budget)?))),
+        "U16" => Ok(Some(PsValue::U16(parse_int(reader, "U16", budget)?))),
+        "U32" => Ok(Some(PsValue::U32(parse_int(reader, "U32", budget)?))),
+        "U64" => Ok(Some(PsValue::U64(parse_int(reader, "U64", budget)?))),
         "D" => {
-            let text = read_text_bounded(reader, "D", max_bytes)?;
+            let text = read_text_bounded(reader, "D", budget)?;
             Ok(Some(PsValue::Decimal(text.trim().to_string())))
         }
         "C" => {
-            let text = read_text_bounded(reader, "C", max_bytes)?;
+            let text = read_text_bounded(reader, "C", budget)?;
             // A `[char]` is one UTF-16 code unit on the wire
             // (`XmlConvert.ToString((UInt16)c)`), so half of an emoji comes
             // as `<C>55357</C>`: a surrogate is no `char`, and one of them
@@ -933,46 +936,46 @@ pub(super) fn parse_scalar_element(
             )))
         }
         "BA" => {
-            let text = read_text_bounded(reader, "BA", max_bytes)?;
+            let text = read_text_bounded(reader, "BA", budget)?;
             let bytes = super::encode::base64_decode(text.trim())
                 .ok_or_else(|| PsrpError::clixml("BA: invalid base64".to_string()))?;
             Ok(Some(PsValue::Bytes(bytes)))
         }
         "DT" => {
-            let text = read_text_bounded(reader, "DT", max_bytes)?;
+            let text = read_text_bounded(reader, "DT", budget)?;
             Ok(Some(PsValue::DateTime(text)))
         }
         "TS" => {
-            let text = read_text_bounded(reader, "TS", max_bytes)?;
+            let text = read_text_bounded(reader, "TS", budget)?;
             Ok(Some(PsValue::Duration(text)))
         }
         "G" => {
-            let text = read_text_bounded(reader, "G", max_bytes)?;
+            let text = read_text_bounded(reader, "G", budget)?;
             let uuid = uuid::Uuid::parse_str(text.trim())
                 .map_err(|err| PsrpError::clixml(format!("G: {err}")))?;
             Ok(Some(PsValue::Guid(uuid)))
         }
         "Version" => {
-            let text = read_text_bounded(reader, "Version", max_bytes)?;
+            let text = read_text_bounded(reader, "Version", budget)?;
             Ok(Some(PsValue::Version(text)))
         }
         "URI" => {
-            let text = read_text_bounded(reader, "URI", max_bytes)?;
+            let text = read_text_bounded(reader, "URI", budget)?;
             Ok(Some(PsValue::Uri(text)))
         }
         "XD" => {
-            let text = read_text_bounded(reader, "XD", max_bytes)?;
+            let text = read_text_bounded(reader, "XD", budget)?;
             Ok(Some(PsValue::Xml(text)))
         }
         // `SBK` is PowerShell's tag (MS-PSRP 2.2.5.1.23). `SCT` was never
         // one: it is what psrp-rs itself used to write, still accepted so
         // that such output decodes.
         tag @ ("SBK" | "SCT") => {
-            let text = read_text_bounded(reader, tag, max_bytes)?;
+            let text = read_text_bounded(reader, tag, budget)?;
             Ok(Some(PsValue::ScriptBlock(text)))
         }
         "SS" => {
-            let text = read_text_bounded(reader, "SS", max_bytes)?;
+            let text = read_text_bounded(reader, "SS", budget)?;
             Ok(Some(PsValue::SecureString(text)))
         }
         _ => {
@@ -1019,7 +1022,7 @@ fn parse_obj_to_string(
     obj: &mut PsObject,
     state: &DecoderState,
 ) -> Result<()> {
-    let text = read_text_bounded(reader, "ToString", state.remaining_decoded())?;
+    let text = read_text_bounded(reader, "ToString", state.text_budget())?;
     obj.to_string = Some(text);
     Ok(())
 }
@@ -1282,7 +1285,14 @@ pub(super) fn parse_type_names_bounded(
         {
             Event::Start(e) if e.name().as_ref() == "T" => {
                 let remaining = decoded_limit.saturating_sub(*decoded);
-                let text = read_text_bounded(reader, "T", remaining)?;
+                let text = read_text_bounded(
+                    reader,
+                    "T",
+                    TextBudget {
+                        remaining,
+                        limit: decoded_limit,
+                    },
+                )?;
                 let item_cost = header.saturating_add(weight_of_len(text.len()));
                 let next = decoded.saturating_add(item_cost);
                 if next > decoded_limit {
@@ -1312,16 +1322,28 @@ pub(super) fn parse_type_names_bounded(
     Ok(out)
 }
 
+/// Remaining and total decode budget passed to [`read_text_bounded`].
+///
+/// The raw read cap uses `remaining` so a hostile payload fails immediately
+/// under a nearly full budget, while the error message always cites `limit`
+/// (the configured pipeline/document limit rather than the arbitrary leftover).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TextBudget {
+    pub(super) remaining: u64,
+    pub(super) limit: u64,
+}
+
 /// Read element text up to `</closing>`, bounding raw buffered text by
-/// `max_bytes * 7 + 64` (accounting for worst-case 7-byte `_xHHHH_` escapes
+/// `remaining * 7 + 64` (accounting for worst-case 7-byte `_xHHHH_` escapes
 /// and base64 whitespace) so a hostile 100 MiB text node fails immediately
 /// under a tight decode budget rather than allocating the whole payload first.
 pub(super) fn read_text_bounded(
     reader: &mut Reader<&[u8]>,
     closing: &str,
-    max_bytes: u64,
+    budget: TextBudget,
 ) -> Result<String> {
-    let raw_cap = max_bytes.saturating_mul(7).saturating_add(64);
+    let raw_cap = budget.remaining.saturating_mul(7).saturating_add(64);
+    let limit = budget.limit;
     let mut out = String::new();
     let mut buf = Vec::new();
     loop {
@@ -1332,7 +1354,7 @@ pub(super) fn read_text_bounded(
             Event::Text(t) => {
                 if weight_of_len(out.len().saturating_add(t.len())) > raw_cap {
                     return Err(PsrpError::clixml(format!(
-                        "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                        "CLIXML text in <{closing}> exceeds the {limit}-byte limit"
                     )));
                 }
                 out.push_str(&t);
@@ -1344,7 +1366,7 @@ pub(super) fn read_text_bounded(
                 {
                     if weight_of_len(out.len().saturating_add(c.len_utf8())) > raw_cap {
                         return Err(PsrpError::clixml(format!(
-                            "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                            "CLIXML text in <{closing}> exceeds the {limit}-byte limit"
                         )));
                     }
                     out.push(c);
@@ -1354,7 +1376,7 @@ pub(super) fn read_text_bounded(
                         Some(s) => {
                             if weight_of_len(out.len().saturating_add(s.len())) > raw_cap {
                                 return Err(PsrpError::clixml(format!(
-                                    "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                                    "CLIXML text in <{closing}> exceeds the {limit}-byte limit"
                                 )));
                             }
                             out.push_str(s);
@@ -1371,7 +1393,7 @@ pub(super) fn read_text_bounded(
                 let s = c.as_ref();
                 if weight_of_len(out.len().saturating_add(s.len())) > raw_cap {
                     return Err(PsrpError::clixml(format!(
-                        "CLIXML text in <{closing}> exceeds the {max_bytes}-byte limit"
+                        "CLIXML text in <{closing}> exceeds the {limit}-byte limit"
                     )));
                 }
                 out.push_str(s);
@@ -3147,5 +3169,24 @@ mod tests {
         assert_eq!(DEFAULT_MAX_DECODED_SIZE, 1 << 30);
         let budget = DecodeBudget::new(DEFAULT_MAX_DECODED_SIZE);
         assert_eq!((budget.limit, budget.used), (1 << 30, 0));
+    }
+
+    /// When a multi-message pipeline budget is nearly full and the next `<S>`
+    /// trips `read_text_bounded`, the error must report the total configured
+    /// limit rather than the arbitrary leftover bytes.
+    #[test]
+    fn read_text_bounded_reports_total_budget_limit() {
+        let limit = 4096;
+        let mut budget = DecodeBudget::new(limit);
+        let fill = format!("<S>{}</S>", "a".repeat(3900));
+        parse_clixml_within(&fill, &mut budget).unwrap();
+        let overflow = format!("<S>{}</S>", "b".repeat(2000));
+        let err = parse_clixml_within(&overflow, &mut budget).unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "CLIXML text in <S> exceeds the {limit}-byte limit"
+            )),
+            "expected read_text_bounded total limit error, got {err}"
+        );
     }
 }

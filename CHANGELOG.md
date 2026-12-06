@@ -6,6 +6,44 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [5.1.1] — 2026-12-06
+
+Patch release raising the `winrm-rs` floor to `3.1.0` and fixing three
+regressions from `5.1.0` surfaced by live Windows Server 2012 R2 / 2016 /
+2025 / AD DC integration testing.
+
+### Changed
+
+- **Bumped `winrm-rs` floor to `3.1.0`** (`Cargo.toml` / `Cargo.lock`),
+  inheriting `AuthMethod::Negotiate`, stabilized CredSSP with
+  Kerberos-inside-CredSSP (`--features credssp,kerberos`), per-client Kerberos
+  principal selection and RFC 5588 password auth
+  (`WinrmClientBuilder::kerberos_principal` / `kerberos_password_auth`),
+  SOAP/NTLM/CredSSP/Shell security hardening, redacted `Debug` on
+  `WinrmClient` / `WinrmClientBuilder` / `Shell`, `PartialEq`/`Eq` on
+  `AuthMethod`, and `Eq` on `EncryptionMode`.
+- Extended `tests/integration_real.rs` to support `PSRP_INTEGRATION_AUTH`
+  values `negotiate`, `credssp`, and `kerberos` alongside `ntlm` and `basic`,
+  plus optional `PSRP_INTEGRATION_DOMAIN`, `PSRP_INTEGRATION_HTTPS_CERT_SHA256`
+  (pinned HTTPS verification), `PSRP_INTEGRATION_KRB_PRINCIPAL`, and
+  `PSRP_INTEGRATION_KRB_PASSWORD_AUTH`.
+
+### Fixed
+
+- **Sequential pipeline cancellation over WinRM (`CommandState/Done` EOF)**:
+  `RunspacePool::next_pipeline_message` now stamps synthesized EOF
+  `PipelineState(4)` messages with the active pipeline's `pid` (and fails fast
+  on EOF mid-fragment), preventing `PipelineHandle::next_event_inner` and
+  `get_command_metadata` from dropping EOF under strict PID filtering and
+  hanging on the pool stream while still dropping forged `pid == Uuid::nil()`
+  messages from the wire.
+- **CLIXML decode-limit error messages**: `read_text_bounded` now caps raw
+  buffering by the remaining budget while reporting the configured total
+  `limit` (`"{limit}-byte limit"`) rather than the arbitrary leftover bytes.
+- **Live `PsHost` integration test**: `live_host_write_host_and_read_host` now
+  implements both `PsHost::read_line` (`Read-Host`) and `PsHost::prompt`
+  (`Read-Host 'prompt'`).
+
 ## [5.1.0] — 2026-12-05
 
 Backwards-compatible minor release on the `winrm-rs` 3.x line (Rust 1.100).
