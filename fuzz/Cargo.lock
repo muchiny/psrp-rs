@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "psrp-rs"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "aes",
  "async-trait",

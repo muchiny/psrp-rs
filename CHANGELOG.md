@@ -6,6 +6,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [5.1.1] — 2026-12-06
+
+Patch release raising the `winrm-rs` floor to `3.1.0` and fixing three
+regressions from `5.1.0` surfaced by live Windows Server 2012 R2 / 2016 /
+2025 / AD DC integration testing.
+
 ### Changed
 
 - **Bumped `winrm-rs` floor to `3.1.0`** (`Cargo.toml` / `Cargo.lock`),
