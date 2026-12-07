@@ -12,6 +12,10 @@ all-features = true
 
 [advisories]
 yanked = "deny"
+# cargo-deny 0.22 changed the default of `unmaintained` from "all" to
+# "workspace". Keep "all" so transitive unmaintained crates stay tracked
+# (including RUSTSEC-2026-0543 below).
+unmaintained = "all"
 ignore = [
   # RUSTSEC-2026-0543 — `chrono` marked unmaintained (not a vulnerability).
   # Pulled transitively by `russh-util` 0.52.0 (via `russh` 0.65.4, the latest
