@@ -1,4 +1,20 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.rand]]
+who = "Wernert Loïc <45450136+muchiny@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "0.10.3 -> 0.10.4"
+notes = "Reviewed diff 0.10.3..0.10.4: adds serde Deserialize bounds validation for UniformDuration (#1841) and docs clarifications in std/thread RNGs; no unsafe added."
+
+[[audits.uuid]]
+who = "Wernert Loïc <45450136+muchiny@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "1.29.2 -> 1.29.3"
+notes = "Reviewed diff v1.29.2..v1.29.3: serde deserialization cleanup, removes atomic crate in favor of std AtomicU16 / Cell fallback on targets without 16-bit atomics; no unsafe added."
+
+[[audits.zeroize]]
+who = "Wernert Loïc <45450136+muchiny@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "1.9.1 -> 1.9.2"
+notes = "Reviewed diff zeroize-v1.9.1..zeroize-v1.9.2: adds zeroize_bytes and bulk slice zeroization using write_bytes + optimization_barrier (asm targets) or chunked write_volatile fallback; non-asm optimization_barrier uses core::hint::black_box; safety invariants verified."
