@@ -74,7 +74,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 # `ring` instead of the default `aws-lc-rs`: keeps `aws-lc-sys` out of the tree.
 # 0.65.4 brings the client-side fixes against a hostile server (GHSA-4p9f-7p9m-5vfg,
 # GHSA-fw5c-8223-6h42, GHSA-3hm4-p7h4-rvwp) and moves `russh` to stable `rsa` 0.10.
-russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa", "flate2"], optional = true }
+russh = { version = "0.66.1", default-features = false, features = ["ring", "rsa", "flate2"], optional = true }
 hmac = { version = "0.13", optional = true }
 # HMAC-SHA1 for hashed `known_hosts` entries. Aliased because `sha1` was a
 # direct dependency on the 0.10 line until `rsa`'s `sha1` feature went away
